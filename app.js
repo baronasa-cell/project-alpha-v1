@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.11.28.3'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.11.30.1'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -183,6 +183,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         setupHistoryFilters();
         setupHistoryBulkStatus();
         setupShippingChange_();
+        setupManufacturing_();
         setupPurchaseCorrection_();
         setupScrollTopStockBar();
         setupScannerListeners(); // スキャナーはデータロードを待たずに即座に有効化
@@ -805,6 +806,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function getHistoryBulkReason(tab, row) {
+        if (tab === 'manufacturing' && row['工程別数量']) {
+            const s = mfClientState_(row);
+            if (s.invalid || row['処理中情報'] || !s.started) return '工程数量・処理結果を確認してください。';
+            if (['製造開始','製造中','テスト中','梱包中'].filter(k => s.counts[k] > 0).length > 1) return '工程が分かれています。個別に変更してください。';
+        }
         const spec = bulkStatusSpec_(tab);
         const state = getHistoryBulkState(tab);
         const id = String(row[spec.id] || '');
@@ -904,7 +910,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const spec = bulkStatusSpec_(tab);
                 const rows = filterHistoryRows(tab, lastHistoryData?.history?.[spec.sheet] || [], historyFilters.get(tab) || {});
                 return { scope: tab, target: state.target, date: state.date, items: rows.filter(row => state.selected.has(String(row[spec.id])))
-                    .map(row => ({ id: String(row[spec.id]), status: String(row['ステータス'] || '').trim() })) };
+                    .map(row => ({ id: String(row[spec.id]), status: String(row['ステータス'] || '').trim(), ...(tab === 'manufacturing' && row['工程別数量'] ? {rev:mfClientState_(row).rev} : {}) })) };
             };
             query('check').onclick = () => {
                 if (state.busy || state.pending || !state.target || !state.selected.size) return;
@@ -912,6 +918,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const rows = lastHistoryData?.history?.[historySheets[tab]] || [];
                 const spec = bulkStatusSpec_(tab);
                 try {
+                    if (tab === 'manufacturing') {
+                        const modes=batch.items.map(item => Boolean(rows.find(row=>String(row[spec.id])===item.id)?.['工程別数量']));
+                        if(modes.some(Boolean)&&!modes.every(Boolean)) throw Error('従来方式と新方式を分けて選択してください。');
+                    }
                     const changes = batch.items.map(item => {
                         const row = rows.find(row => String(row[spec.id]) === item.id);
                         const updates = prepareBulkStatusChange_(tab, row, batch.target, batch.date);
@@ -943,6 +953,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             async function send() {
                 if (state.busy || !state.pending) return;
                 state.busy = true; invalidate(); updateHistoryBulkControls(tab); redraw();
+                setButtonBusy_(query('retry'), true, '保存中…');
                 try {
                     const response = await fetchAPI('updateStatusesBulk', { batch: state.pending });
                     if (response.status === 'rejected' && response.safeToEdit) {
@@ -957,11 +968,14 @@ document.addEventListener('DOMContentLoaded', async () => {
                     localStorage.removeItem(historyBulkStorageKey(tab));
                     state.pending = null; state.selected.clear();
                     showHistoryBulkResults(tab, '更新結果');
+                    const updated=state.results.filter(result=>result.state==='updated').length;
+                    if(state.results.every(result=>result.state==='updated'))showToast(updated+'件のステータスを変更しました');
                 } catch (error) {
                     showHistoryBulkResults(tab, error.message + ' 同じ送信内容で結果を確認してください。在庫・帳簿の確認が必要な履歴は再実行しません。');
                 } finally {
                     try { await initSystem('all'); } catch (_) { showToast('履歴の更新に失敗しました。同期してください。', 'error'); }
                     state.busy = false; redraw(); updateHistoryBulkControls(tab);
+                    setButtonBusy_(query('retry'), false);updateHistoryBulkControls(tab);
                 }
             }
             query('retry').onclick = send;
@@ -975,7 +989,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const normalize = value => text(value).normalize("NFKC").toLowerCase();
         const keyword = normalize(filter.keyword);
         return data.filter(row => {
-            if (filter.status && text(row["ステータス"]) !== filter.status) return false;
+            if (filter.status && text(row["ステータス"]) !== filter.status && !(tab === 'manufacturing' && row['工程別数量'] && mfClientState_(row)?.counts?.[filter.status] > 0)) return false;
             const name = row["品名"] || row["完成品名"];
             if (filter.item && text(name) !== filter.item) return false;
             if (filter.buyer && text(row["売先"]) !== filter.buyer) return false;
@@ -996,6 +1010,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         for (const select of panel.querySelectorAll("select")) {
             const selected = panel.open ? select.value : filter[select.name] || "";
             const values = new Set(data.map(row => String(columns[select.name](row) ?? "").trim()).filter(Boolean));
+            if (tab === 'manufacturing' && select.name === 'status') {
+                for (const row of data) if (row['工程別数量']) {
+                    const state = mfClientState_(row);
+                    for (const [stage,quantity] of Object.entries(state.counts || {})) if (quantity > 0) values.add(stage);
+                }
+            }
             if (selected) values.add(selected);
             select.replaceChildren(new Option("すべて", ""), ...[...values].sort().map(value => new Option(value, value)));
             select.value = selected;
@@ -2000,8 +2020,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     /**
      * 全てのサジェスト入力欄に検索ボタンを付与
      */
-    function initQuickSearchButtons() {
-        document.querySelectorAll('input[list]').forEach(input => {
+    function initQuickSearchButtons(root = document) {
+        root.querySelectorAll('input[list]').forEach(input => {
             // 既にボタンがあるか、特定の除外対象（マスタ編集用など）でなければ追加
             if (input.parentElement.classList.contains('input-with-icon')) return;
             if (input.id.startsWith('master-')) return;
@@ -2318,7 +2338,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (sheet === 'T_販売') fields.push(['売先', text(data.buyer)], ['発送方法', text(data.shipping)], ['送料', money(data.shippingCost)]);
         fields.push([mode === 'new' ? 'ステータス' : 'ステータス変更', mode === 'new' ? text(data.status) : text(oldStatus) + ' → ' + text(data.status)]);
         let notice = '確定すると、この内容を送信します。';
-        if (data.status === 'キャンセル') notice = '関連する在庫の取消処理を行います。';
+        if (sheet === 'T_製造' && data.mfStageOnly) notice = '工程別の数量だけを変更します。部材・在庫・原価は変更しません。';
+        else if (data.status === 'キャンセル') notice = '関連する在庫の取消処理を行います。';
         else if (sheet === 'T_仕入' && ['入庫済み', '入庫済', '完了'].includes(data.status)) notice = '入庫対象の場合、仕入数量を在庫へ反映します。';
         else if (sheet === 'T_製造' && data.status === '製造開始') notice = '製造予定数に必要な部品の引当処理を行います。';
         else if (sheet === 'T_製造' && data.status === '完了') notice = '完成品の入庫処理を行います。';
@@ -2596,10 +2617,18 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function handleSubmission(btn, sheet, data) {
+        if (btn.disabled) return;
+        let mfStorageKey = '';
+        if (sheet === 'T_製造') {
+            mfStorageKey = 'inventory_mf_start_' + GAS_URL;
+            const signature = JSON.stringify(data);
+            let saved;
+            try { saved = JSON.parse(localStorage.getItem(mfStorageKey) || 'null'); } catch (_) {}
+            data.requestId = saved?.signature === signature ? saved.id : mfRequestId_();
+            try { localStorage.setItem(mfStorageKey, JSON.stringify({ signature, id: data.requestId })); } catch (_) {}
+        }
         const originalHTML = btn.innerHTML;
-        btn.innerHTML = '<ion-icon name="sync-outline" class="spinning"></ion-icon> 登録中...';
-        btn.disabled = true;
-        setLoading(true, 'データを登録中...');
+        setButtonBusy_(btn, true, '登録中…');
 
         const refreshScope = (sheet === 'T_仕入') ? 'purchase' :
             (sheet === 'T_経費') ? 'expense' :
@@ -2608,9 +2637,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         try {
             const response = await fetchAPI('registerTransaction', { sheet: sheet, data: data, scope: refreshScope });
+            if (sheet === 'T_製造' && response.status === 'review') {
+                mfSync_(response);
+                if (response.id) await mfOpen_(response.id,'recover');
+                return;
+            }
             if (response.status === 'success') {
-                btn.innerHTML = '<ion-icon name="checkmark-outline"></ion-icon> 完了';
-                btn.style.background = 'var(--accent-green)';
+                if (mfStorageKey) { try { localStorage.removeItem(mfStorageKey); } catch (_) {} }
 
                 // 入力フォームの初期化
                 const tabContent = btn.closest('.tab-content');
@@ -2680,7 +2713,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     const processed = processClientData(lastRawData);
                     lastHistoryData = processed;
                     renderAllHistory(processed);
-                    if (sheet === 'T_仕入' && hData.rawData?.['T_在庫集計']) {
+                    if ((sheet === 'T_仕入' || sheet === 'T_製造') && hData.rawData?.['T_在庫集計']) {
                         syncShippingInventory_(hData.rawData['T_在庫集計']);
                     } else {
                         refreshInventoryUI(); // 在庫一覧も更新
@@ -2696,13 +2729,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     initSystem();
                 }
 
-                showToast(`登録が完了しました`);
-
-                setTimeout(() => {
-                    btn.innerHTML = originalHTML;
-                    btn.style.background = '';
-                    btn.disabled = false;
-                }, 2000);
+                showToast('登録しました');
             } else {
                 throw new Error(response.message);
             }
@@ -2712,7 +2739,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             btn.innerHTML = originalHTML;
             btn.disabled = false;
         } finally {
-            setLoading(false);
+            setButtonBusy_(btn, false);
         }
     }
 
@@ -2732,7 +2759,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         for (const row of history['T_製造'] || []) {
             if (['製造開始', '製造中', 'テスト中', '梱包中'].includes(String(row['ステータス'] || '').trim())) {
-                add(row, 'manufacturing', row['数量'] ?? row['製造数量']);
+                const state = typeof mfClientState_ === 'function' ? mfClientState_(row) : null;
+                add(row, 'manufacturing', state ? ['製造開始','製造中','テスト中','梱包中'].reduce((n,k) => n + (state.counts?.[k] || 0),0) : row['数量'] ?? row['製造数量']);
             }
         }
         for (const row of history['T_経費'] || []) {
@@ -3540,6 +3568,7 @@ document.addEventListener('DOMContentLoaded', async () => {
      * 履歴カード単体要素の生成
      */
     function createHistoryCardElement(tab, item) {
+        if (tab === 'manufacturing' && item['工程別数量']) return mfCard_(item);
         const card = document.createElement('div');
         card.className = 'history-card glass-card';
 
@@ -3590,6 +3619,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             <div class="history-card-header">
                 <div class="header-left">
                     <span class="history-id">${id}</span>
+                    ${tab === 'manufacturing' ? '<span class="badge badge-secondary">従来方式</span>' : ''}
                     ${(tab === 'sales' && item['売先']) ? `<span class="badge badge-buyer">${escapeHtml(item['売先'])}</span>` : ''}
                     ${(tab === 'sales' && item['送料負担区分'] == 1) ? '<span class="badge badge-warning">落札者負担</span>' : ''}
                     ${(tab === 'expense' && item['管理対象'] == 1) ? '<span class="badge badge-info"><ion-icon name="cube-outline"></ion-icon> 在庫対象</span>' : ''}
@@ -3784,6 +3814,8 @@ document.addEventListener('DOMContentLoaded', async () => {
      */
     let currentManufacturingIdForAdd = null;
     function showAddMaterialModal(id) {
+        const row = lastHistoryData?.history?.['T_製造']?.find(r => String(r['製造ID']) === String(id));
+        if (row?.['工程別数量']) return mfOpen_(String(id), 'add');
         currentManufacturingIdForAdd = id;
         const modal = document.getElementById('add-material-modal');
         if (!modal) return;
@@ -3809,8 +3841,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         const btn = document.getElementById('add-material-submit');
         const originalHTML = btn.innerHTML;
-        btn.innerHTML = '<ion-icon name="sync-outline" class="spinning"></ion-icon> 実行中...';
-        btn.disabled = true;
+        setButtonBusy_(btn, true, '登録中…');
 
         try {
             const res = await fetchAPI('addMaterialToManufacturing', {
@@ -3839,8 +3870,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (e) {
             alert("エラー: " + e.message);
         } finally {
-            btn.innerHTML = originalHTML;
-            btn.disabled = false;
+            setButtonBusy_(btn, false);
         }
     }
 
@@ -4063,9 +4093,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const confirmation = confirmTransaction_(sheetName, 'update', confirmationData, oldStatus, id);
         if (confirmation === false || (confirmation !== true && !await confirmation)) return;
 
-        btn.innerHTML = '<ion-icon name="sync-outline" class="spinning"></ion-icon>';
-        btn.disabled = true;
-        setLoading(true, 'データを更新中...');
+        setButtonBusy_(btn, true, '保存中…');
 
         const refreshScope = (id.startsWith('P') || id.startsWith('A')) ? 'purchase' :
             id.startsWith('E') ? 'expense' :
@@ -4084,8 +4112,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
 
             if (response.status === 'success') {
-                btn.innerHTML = '<ion-icon name="checkmark-outline"></ion-icon>';
-                showToast(`${id} の更新が完了しました`);
+                showToast('変更を保存しました');
 
                 // 応答に同梱された差分データで即時更新
                 if (response.newRecord && response.sheetName) {
@@ -4139,7 +4166,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             btn.innerHTML = originalHTML;
             btn.disabled = false;
         } finally {
-            setLoading(false);
+            setButtonBusy_(btn, false);
         }
         } finally {
             delete btn.dataset.confirming;
@@ -4263,8 +4290,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             const profitYearHTML = isFY ? '' : getGrowthHTML(calcRate(current.profit, lastYear.profit), yearLabel);
 
             const pSales = current.personalSales || 0;
-            const salesTotalHTML = `¥${Math.round(current.sales).toLocaleString()}${pSales > 0 ? `<br><span style="font-size:12px;color:var(--text-muted);">(¥${Math.round(current.sales + pSales).toLocaleString()})</span>` : ''}`;
-            const profitTotalHTML = `¥${Math.round(current.profit).toLocaleString()}${pSales > 0 ? `<br><span style="font-size:12px;color:var(--text-muted);">(¥${Math.round(current.profit + pSales).toLocaleString()})</span>` : ''}`;
+            const salesTotalHTML = `¥${current.sales.toLocaleString('ja-JP',{maximumFractionDigits:2})}${pSales > 0 ? `<br><span style="font-size:12px;color:var(--text-muted);">(¥${(current.sales + pSales).toLocaleString('ja-JP',{maximumFractionDigits:2})})</span>` : ''}`;
+            const profitTotalHTML = `¥${current.profit.toLocaleString('ja-JP',{maximumFractionDigits:2})}${pSales > 0 ? `<br><span style="font-size:12px;color:var(--text-muted);">(¥${(current.profit + pSales).toLocaleString('ja-JP',{maximumFractionDigits:2})})</span>` : ''}`;
 
             summaryCards.innerHTML = `
                 <div class="dashboard-summary-period" aria-live="polite">集計対象：${summaryYear}年${isFY ? '通期' : (summaryPeriod.startsWith('Q') ? '第' + summaryPeriod[1] + '四半期' : Number(summaryPeriod) + '月')}</div>
@@ -4275,7 +4302,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 </div>
                 <div class="mini-summary-card expense">
                     <label>経費合計</label>
-                    <div class="val">¥${Math.round(current.cost).toLocaleString()}</div>
+                    <div class="val">¥${current.cost.toLocaleString('ja-JP',{maximumFractionDigits:2})}</div>
                 </div>
                 <div class="mini-summary-card profit">
                     <label>純利益</label>
@@ -4382,8 +4409,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const businessPct = totalSales > 0 ? (businessSales / totalSales) * 100 : 0;
                 const personalPct = totalSales > 0 ? (personalSales / totalSales) * 100 : 0;
                 const businessHeight = (businessSales / maxVal) * 100;
-                const cHeight = (monthlySum[m].cost / maxVal) * 100;
-                const label = m.split('-')[1] + '月';
+                const cHeight = Math.max(0,monthlySum[m].cost / maxVal) * 100;
+                const label = m.split('-')[1] + '月' + (monthlySum[m].cost < 0 ? '<br>費用減額' : '');
                 const selected = m === (dashboardSelectedMonth || selectedMonth);
                 const groupAttrs = `class="bar-group dashboard-month-option ${selected ? 'is-selected' : ''}" data-month="${m}" role="button" tabindex="0" aria-label="${m.split('-')[0]}年${Number(m.split('-')[1])}月の集計を表示" aria-pressed="${selected}"`;
                 // バグ報告11修正: バー2本構成（1本目: 売上+個人積み上げ、2本目: 費用）
@@ -4539,7 +4566,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         <td>${sp > 0 ? '¥' + sp.toLocaleString() : "-"}</td>
                         <td>${d > 0 ? '¥' + d.toLocaleString() : "-"}</td>
                         <td>${f > 0 ? '¥' + f.toLocaleString() : "-"}</td>
-                        <td>${ms > 0 ? '¥' + ms.toLocaleString() : "-"}</td>
+                        <td>${ms !== 0 ? '¥' + ms.toLocaleString() : "-"}</td>
                         <td class="profit-col">¥${rowProfit.toLocaleString()}</td>
                     </tr>
                 `;
@@ -4547,7 +4574,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             const updateEl = (id, val) => {
                 const el = document.getElementById(id);
-                const rounded = Math.round(val || 0);
+                const rounded = Math.round(Number(val || 0) * 100) / 100;
                 if (el) el.textContent = rounded > 0 ? '¥' + rounded.toLocaleString() : (rounded < 0 ? '-¥' + Math.abs(rounded).toLocaleString() : '0');
             };
 
@@ -5677,30 +5704,51 @@ document.addEventListener('DOMContentLoaded', async () => {
     /**
      * トースト通知を表示する
      */
+    function setButtonBusy_(button, busy, label = '保存中…') {
+        if (!button) return;
+        if (busy) {
+            if (button.dataset.feedbackHtml !== undefined) return;
+            button.dataset.feedbackHtml = button.innerHTML;
+            button.dataset.feedbackDisabled = String(button.disabled);
+            button.disabled = true;
+            button.setAttribute('aria-busy', 'true');
+            button.classList.add('feedback-busy');
+            button.innerHTML = '<ion-icon name="sync-outline" class="spinning" aria-hidden="true"></ion-icon><span></span>';
+            button.querySelector('span').textContent = label;
+        } else if (button.dataset.feedbackHtml !== undefined) {
+            button.innerHTML = button.dataset.feedbackHtml;
+            button.disabled = button.dataset.feedbackDisabled === 'true';
+            button.removeAttribute('aria-busy');
+            button.classList.remove('feedback-busy');
+            delete button.dataset.feedbackHtml;
+            delete button.dataset.feedbackDisabled;
+        }
+    }
+
     function showToast(message, type = 'success') {
         const container = document.getElementById('toast-container');
         if (!container) return;
-
+        const persistent = type === 'error' || type === 'warning';
+        // 短い成功・案内通知は積み重ねず、最新の結果を表示する。
+        if (!persistent) container.querySelectorAll('.toast:not(.toast-persistent)').forEach(node => node.remove());
         const toast = document.createElement('div');
-        toast.className = `toast ${type}`;
-        const icon = type === 'success' ? 'checkmark-circle-outline' : 'alert-circle-outline';
-
-        toast.innerHTML = `
-            <ion-icon name="${icon}"></ion-icon>
-            <span>${message}</span>
-        `;
-
-        container.appendChild(toast);
-
-        // アニメーション終了後に削除
-        setTimeout(() => {
-            toast.remove();
-        }, 3000);
-
-        // モバイルならバイブレーション
-        if (type === 'success' && navigator.vibrate) {
-            navigator.vibrate(50);
+        toast.className = 'toast ' + (['success','error','warning','info'].includes(type) ? type : 'info') + (persistent ? ' toast-persistent' : '');
+        toast.setAttribute('role', persistent ? 'alert' : 'status');
+        const icon = document.createElement('ion-icon');
+        icon.setAttribute('name', type === 'success' ? 'checkmark-circle-outline' : type === 'info' ? 'information-circle-outline' : 'alert-circle-outline');
+        icon.setAttribute('aria-hidden', 'true');
+        const text = document.createElement('span');
+        text.textContent = String(message);
+        toast.append(icon, text);
+        if (persistent) {
+            const close = document.createElement('button');
+            close.type = 'button'; close.className = 'toast-close'; close.textContent = '×';
+            close.setAttribute('aria-label', '通知を閉じる');
+            close.onclick = () => toast.remove();
+            toast.appendChild(close);
         }
+        container.appendChild(toast);
+        if (!persistent) setTimeout(() => toast.remove(), 3000);
     }
 
     /**
@@ -6111,6 +6159,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 try { persist(); } catch (_) { state.locked = previouslyLocked; throw new Error('入力内容を端末に保存できないため登録を中止しました。ブラウザの保存設定を確認してください。'); }
                 busy = true;
                 updateControls();
+                setButtonBusy_(el('confirm'), true, '登録中…');
                 showResults('決済番号：' + state.group.id + '　登録結果を確認中…');
                 const response = await fetchAPI('registerForeignPurchase', { group: state.group });
                 if (response.status === 'rejected') {
@@ -6120,6 +6169,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     state.done = response.status === 'success';
                     state.results = response.results;
                     showResults(state.done ? 'すべて登録しました。' : '要確認の明細があります。仕入・経費の履歴と備考の決済番号を照合してください。登録済み明細は再送しません。');
+                    if(state.done)showToast(state.group.lines.length+'件を登録しました');
                 } else throw new Error(response.message || '登録結果を取得できませんでした。');
                 try { persist(); } catch (_) { /* 送信前の決済番号・内容は保存済み */ }
                 if (state.done || response.status === 'review') {
@@ -6129,6 +6179,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 showResults(error.message + (state.locked ? '　同じ決済の結果を確認してください。新しい番号で登録し直さないでください。' : ''));
             } finally {
                 busy = false;
+                setButtonBusy_(el('confirm'), false);
                 updateControls();
             }
         }
@@ -6302,12 +6353,15 @@ document.addEventListener('DOMContentLoaded', async () => {
      * 一括登録を実行
      */
     window.submitBulkRegistration = async function () {
-        if (window.registrationBasket.length === 0) return;
+        if (window.registrationBasket.length === 0 || window.bulkRegistrationBusy) return;
 
         const total = window.registrationBasket.reduce((sum, item) => sum + item.data.price, 0);
         if (!confirm(`${window.registrationBasket.length}件の明細（合計 ¥${total.toLocaleString()}）を一括登録しますか？`)) return;
 
-        setLoading(true, "一括登録中...");
+        window.bulkRegistrationBusy = true;
+        const submitButtons = [...document.querySelectorAll('.bulk-submit-btn')];
+        const count = window.registrationBasket.length;
+        submitButtons.forEach(button=>setButtonBusy_(button,true,'登録中…'));
         try {
             const result = await fetchAPI('registerBulk', {
                 transactions: window.registrationBasket,
@@ -6315,7 +6369,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
 
             if (result.status === 'success') {
-                showToast("一括登録が完了しました。");
+                showToast(count+'件を登録しました');
                 window.registrationBasket = [];
                 renderBasket();
 
@@ -6350,7 +6404,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             console.error(e);
             showToast("通信エラー: " + e.toString(), 'error');
         } finally {
-            setLoading(false);
+            window.bulkRegistrationBusy = false;
+            submitButtons.forEach(button=>setButtonBusy_(button,false));
+            renderBasket();
         }
     };
 
@@ -6515,6 +6571,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             state.pending = pending;
         }
         state.busy = true; el('message').textContent = '訂正結果を確認中...'; renderPurchaseCorrection_();
+        setButtonBusy_(el('save'),true,'保存中…');
         const sequence = ++state.sequence;
         try {
             const response = await fetchAPI('correctPurchase', { correction: state.pending });
@@ -6523,6 +6580,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 state.pending = null; state.preview = null; el('preview-content').hidden = true;
                 if (response.status === 'success') {
                     state.done = true; el('message').textContent = '数量・仕入総額と在庫を訂正しました。';
+                    showToast('仕入内容を訂正しました');
                     document.getElementById('transaction-detail-modal')?.classList.remove('active');
                     try {
                         if (!Array.isArray(response.inventorySummary)) throw Error('在庫集計がありません。');
@@ -6543,7 +6601,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         } catch (_) {
             el('message').textContent = '通信が途切れました。新しい番号で訂正せず「送信済みの訂正結果を確認」を押してください。訂正番号：' + state.pending.requestId;
-        } finally { state.busy = false; renderPurchaseCorrection_(); }
+        } finally { state.busy = false; setButtonBusy_(el('save'),false); renderPurchaseCorrection_(); }
     }
 
     function setupPurchaseCorrection_() {
@@ -6681,6 +6739,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             state.pending = pending;
         }
         state.busy = true; el('message').textContent = '変更結果を確認中...'; renderShippingChange_();
+        setButtonBusy_(el('save'),true,'保存中…');
         const sequence = ++state.sequence;
         try {
             const response = await fetchAPI('changeShipping', { change: state.pending });
@@ -6690,6 +6749,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (response.status === 'success') {
                     state.done = true;
                     el('message').textContent = '発送方法と送料を変更しました。';
+                    showToast('発送方法と送料を変更しました');
                     try {
                         const data = await initSystem('sales', { skipMasters: true });
                         syncShippingInventory_(data?.historyData?.rawData?.['T_在庫集計']);
@@ -6702,7 +6762,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         } catch (_) {
             el('message').textContent = '通信が途切れました。新しい変更を送らず「送信済みの変更結果を確認」を押してください。変更番号：' + state.pending.requestId;
-        } finally { state.busy = false; renderShippingChange_(); }
+        } finally { state.busy = false; setButtonBusy_(el('save'),false); renderShippingChange_(); }
     }
 
     function setupShippingChange_() {
@@ -6752,6 +6812,365 @@ document.addEventListener('DOMContentLoaded', async () => {
         return '参考レート：1 USD ≈ ' + rate + '円（表示のみ四捨五入）';
     }
 
+    function mfRequestId_() {
+        return 'MF-' + crypto.randomUUID();
+    }
+
+    function mfClientState_(row) {
+        if (!row['工程別数量']) return null;
+        try {
+            const s = JSON.parse(row['工程別数量']);
+            if (s.v !== 1 || !s.counts || Object.values(s.counts).some(n => !Number.isSafeInteger(n) || n < 0) ||
+                Object.values(s.counts).reduce((a,b) => a+b,0) !== Number(row['数量'])) throw Error();
+            return s;
+        } catch (_) { return { invalid:true }; }
+    }
+
+    function mfCard_(row) {
+        const card = document.createElement('div');
+        card.className = 'history-card glass-card mf-card';
+        const s = mfClientState_(row), id = String(row['製造ID']);
+        const pending = Boolean(row['処理中情報']) || !s.started;
+        const stages = ['製造開始','製造中','テスト中','梱包中'];
+        const groups = stages.filter(k=>s.counts?.[k]>0), counts=Object.entries(s.counts||{}).filter(([,n])=>n>0);
+        const completedUnit=s.counts?.['完了']?(s.finances?.completed||0)/100/s.counts['完了']:null;
+        const mixedPrice=groups.length&&completedUnit!==null&&Math.round(completedUnit*100)!==Math.round(Number(row['単価'])*100);
+        const dateFields=[['開始','製造開始日'],['着手','製造着手日'],['テスト','テスト開始日'],['梱包','梱包開始日'],['完了','製造完了日']];
+        card.innerHTML = '<div class="history-card-header"><div class="header-left"><span class="history-id">'+escapeHtml(id)+'</span></div><div class="header-right">'+
+            (!s.invalid&&!pending ? (groups.length?'<button type="button" class="add-material-btn mf-add" title="部材を追加消費する"><ion-icon name="add-circle-outline"></ion-icon><span>部材追加</span></button>':'')+
+                '<button type="button" class="update-mini-btn mf-save" title="変更を保存" aria-label="変更を保存"><ion-icon name="save-outline"></ion-icon><span>保存</span></button>':'')+'</div></div>'+
+            '<div class="history-product-info"><button type="button" class="history-detail-link">'+escapeHtml(row['品名'])+'</button> 数量：'+escapeHtml(String(row['数量']))+
+            ' '+(mixedPrice?'予定単価':'単価')+'：'+escapeHtml(historyMoney_(row['単価']))+'</div>'+
+            (s.invalid?'<p role="alert">工程別数量が不正です。製造IDを添えて報告してください。</p>':
+                (counts.length>1?'<div class="mf-counts">'+counts.map(([k,n])=>'<span>'+escapeHtml(k)+' '+n+'個</span>').join('')+'</div>':'')+
+                (mixedPrice?'<p class="mf-cost">完成済み平均単価：'+escapeHtml(historyMoney_(completedUnit))+'</p>':'')+
+                '<div class="process-dates-grid mf-dates">'+dateFields.map(([label,key])=>'<div class="date-input-mini"><label>'+label+'</label><div class="static-value">'+escapeHtml(formatDate(row[key],'short'))+'</div></div>').join('')+'</div>'+
+                (groups.length&&!pending?'<div class="mf-inline-controls'+(groups.length>1?' has-source':'')+'"><label'+(groups.length>1?'':' hidden')+'>対象の工程<select class="mf-card-from">'+groups.map(k=>'<option>'+k+'</option>').join('')+'</select></label><label>ステータス<select class="mf-card-to"></select></label><label>数量<input class="mf-card-quantity" type="number" min="1" step="1" inputmode="numeric"></label></div>':'<p>'+escapeHtml(row['ステータス'])+'</p>')+
+                (pending?'<p>処理結果の確認が必要です。同じ操作を新しく登録しないでください。</p>':'')+
+                '<button type="button" class="history-detail-link mf-recover"'+(pending?'':' hidden')+'>処理結果を確認</button>'+
+                '<div class="history-note mf-inline-note"><label>備考<textarea class="note-input mf-note" rows="2" maxlength="44000"'+(pending?' disabled':'')+'>'+escapeHtml(row['備考']||'')+'</textarea></label></div>')+
+            '<p class="mf-card-message" role="status"></p>';
+        card.querySelector('.history-detail-link').onclick = event => openTransactionDetail_('manufacturing',id,event.currentTarget);
+        if (!s.invalid) {
+            card.querySelector('.mf-recover').onclick = () => mfOpen_(id,'recover');
+            const add = card.querySelector('.mf-add'); if (add) add.onclick = () => mfOpen_(id,'add');
+            const from=card.querySelector('.mf-card-from');
+            if(from){
+                const target=card.querySelector('.mf-card-to'),qty=card.querySelector('.mf-card-quantity');
+                const update=()=>{
+                    const all=[...stages,'完了','キャンセル'],active=currentMasters['M_ステータス']||[];
+                    target.innerHTML=all.filter(k=>k===from.value||active.some(r=>r['対象機能']==='製造'&&r['ステータス名称']===k&&r['使用FLG']==1)).map(k=>'<option>'+k+'</option>').join('');
+                    target.value=from.value;qty.value=s.counts[from.value];qty.max=s.counts[from.value];
+                };
+                from.onchange=update;update();
+            }
+            const save=card.querySelector('.mf-save');if(save)save.onclick=()=>mfCardSave_(card,row);
+        }
+        return card;
+    }
+
+    async function mfCardSave_(card,row) {
+        const save=card.querySelector('.mf-save'),message=card.querySelector('.mf-card-message');
+        if(save.disabled||mfUi_.busy||mfUi_.inlineBusy)return;
+        setButtonBusy_(save,true,'保存中…');mfUi_.inlineBusy=true;
+        let submitted=false;
+        try{
+            const s=mfClientState_(row),from=card.querySelector('.mf-card-from')?.value,to=card.querySelector('.mf-card-to')?.value,
+                quantity=Number(card.querySelector('.mf-card-quantity')?.value),note=card.querySelector('.mf-note').value,id=String(row['製造ID']);
+            if(!from||to===from){
+                if(note===String(row['備考']||'')){message.textContent='変更がありません。';return;}
+                message.textContent='保存中...';submitted=true;
+                const r=await fetchAPI('updateTransaction',{id,scope:'manufacturing',updates:{dates:{'備考':note}}});
+                if(r.status!=='success')throw Error(r.message||'保存できませんでした。');mfSync_(r);showToast('変更を保存しました');return;
+            }
+            if(!Number.isSafeInteger(quantity)||quantity<1||quantity>s.counts[from]){message.textContent='数量は1～'+s.counts[from]+'個で指定してください。';return;}
+            if(to==='キャンセル'){await mfOpen_(id,'move',{from,to,quantity,note,rev:s.rev});return;}
+            const request={id,rev:s.rev,requestId:mfRequestId_(),kind:'move',from,to,quantity,reason:'',note};
+            if(to==='完了'){
+                message.textContent='入庫内容を確認中...';
+                const r=await fetchAPI('previewManufacturing',{change:request});
+                if(r.status!=='success')throw Error(r.message||'確認できませんでした。');
+                mfShowReceipt_(request,r.data,row,save);message.textContent='';return;
+            }
+            const confirmed=confirmTransaction_('T_製造','update',{item:row['品名'],quantity,status:to,date:formatISODate(new Date()),mfStageOnly:true},from,id);
+            if(!(typeof confirmed==='boolean'?confirmed:await confirmed))return;
+            message.textContent='保存中...';submitted=true;
+            const r=await fetchAPI('changeManufacturing',{change:request});
+            if(r.status==='rejected'){message.textContent=mfErrorText_(r.message)+' この操作はまだ保存していません。';return;}
+            mfSync_(r);
+            if(r.status!=='success'){mfCardReview_(card,r.message||'処理結果を確認してください。');return;}
+            showToast('変更を保存しました');
+        }catch(error){
+            if(submitted)mfCardReview_(card,mfErrorText_(error.message));
+            else message.textContent=mfErrorText_(error.message);
+        }finally{mfUi_.inlineBusy=false;setButtonBusy_(save,false);save.disabled=!card.querySelector('.mf-recover').hidden;}
+    }
+
+    function mfErrorText_(message) {
+        return String(message||'処理できませんでした。').replace(/^(?:Server Exception:\s*)?(?:Error:\s*)?/,'');
+    }
+
+    function mfCardReview_(card,message) {
+        card.querySelector('.mf-card-message').textContent=mfErrorText_(message);
+        card.querySelector('.mf-recover').hidden=false;
+        for(const input of card.querySelectorAll('select,input,textarea,.mf-save,.mf-add'))input.disabled=true;
+    }
+
+    function mfShowReceipt_(request,preview,row,opener) {
+        document.getElementById('mf-content').classList.remove('mf-add-content');
+        mfUi_.context={id:request.id,item:row['品名'],state:mfClientState_(row)};
+        mfUi_.request=request;mfUi_.preview=preview;mfUi_.opener=opener;
+        document.getElementById('mf-title').textContent='製造完了の確認';
+        const modal=document.getElementById('manufacturing-modal');modal.classList.add('active');
+        document.getElementById('mf-content').innerHTML='<p></p><div id="mf-preview" aria-live="polite"></div><p id="mf-message" role="status"></p><div class="mf-card-actions"><button type="button" class="primary-btn outline-btn" id="mf-edit">戻る</button><button type="button" class="primary-btn" id="mf-submit">完了にする</button></div>';
+        document.querySelector('#mf-content > p').textContent=row['品名']+' '+request.quantity+'個を完成品在庫へ入庫します。';
+        document.getElementById('mf-preview').textContent=mfPreviewText_(preview);
+        document.getElementById('mf-submit').onclick=mfSubmit_;document.getElementById('mf-edit').onclick=mfClose_;
+        document.getElementById('mf-edit').focus();
+    }
+
+    let mfUi_ = { sequence:0, busy:false, context:null, preview:null, request:null, opener:null };
+
+    function mfSync_(response) {
+        if (response.historyData?.rawData) {
+            lastRawData = Object.assign({},lastRawData,response.historyData.rawData);
+            lastHistoryData = processClientData(lastRawData);
+            if (typeof syncShippingInventory_ === 'function' && response.historyData.rawData['T_在庫集計']) syncShippingInventory_(response.historyData.rawData['T_在庫集計']);
+            renderAllHistory(lastHistoryData);
+            saveHistoryToCache(lastRawData);
+            renderLedger();
+        }
+    }
+
+    async function mfOpen_(id, mode='move', preset=null) {
+        if (mfUi_.busy) return;
+        const sequence = ++mfUi_.sequence;
+        mfUi_.opener = document.activeElement;
+        mfUi_.preview = null; mfUi_.request = null;
+        mfUi_.preset=preset;
+        document.getElementById('mf-content').classList.remove('mf-add-content');
+        document.getElementById('mf-title').textContent=mode==='add'?'部材追加':mode==='return-extra'?'追加部材の取消・返却':mode==='recover'?'製造の処理結果確認':preset?.to==='キャンセル'?'製造キャンセル':'製造の変更';
+        const modal = document.getElementById('manufacturing-modal');
+        if (!modal) return alert('画面を最新版へ更新してください。');
+        modal.classList.add('active');
+        document.getElementById('mf-content').textContent = '処理状況を確認中...';
+        document.getElementById('mf-close').focus();
+        // 部材入力は取得済みの履歴で直ちに開く。最新の版・在庫・原価は
+        // previewManufacturing と確定APIが毎回サーバーで検証する。
+        if (mode === 'add') {
+            const row = lastHistoryData?.history?.['T_製造']?.find(r => String(r['製造ID']) === String(id));
+            const state = row && mfClientState_(row);
+            if (state && !state.invalid && state.started && !row['処理中情報']) {
+                mfUi_.context = {id:String(id),item:row['品名'],state,remaining:['製造開始','製造中','テスト中','梱包中'].reduce((n,k)=>n+(state.counts[k]||0),0)};
+                mfUi_.mode=mode;mfRenderEditor_();return;
+            }
+        }
+        try {
+            const response = await fetchAPI('getManufacturingContext',{id});
+            if (sequence !== mfUi_.sequence) return;
+            if (response.status !== 'success') throw Error(response.message || '製造を確認できませんでした。');
+            if(preset?.rev!==undefined&&preset.rev!==response.data.state.rev)throw Error('製造が更新されています。カードを同期してから確認し直してください。まだ保存していません。');
+            mfUi_.context = response.data; mfUi_.mode = mode;
+            if (mode === 'recover' || response.data.needsReview) {
+                const result = await fetchAPI('resumeManufacturing',{id,execute:false});
+                if (sequence !== mfUi_.sequence) return;
+                if (result.status === 'success') { mfSync_(result); mfRenderRecovery_(result.message,false); }
+                else if (result.status === 'pending') mfRenderRecovery_(result.message,true,result.data);
+                else throw Error(result.message || '処理結果を確認できませんでした。');
+            } else mfRenderEditor_();
+        } catch (error) { if (sequence === mfUi_.sequence) document.getElementById('mf-content').textContent = mfErrorText_(error.message); }
+    }
+
+    function mfRenderEditor_() {
+        if(mfUi_.mode==='return-extra'){mfRenderExtraReturn_();return;}
+        const c = mfUi_.context, mode = mfUi_.mode, s = c.state;
+        const stages = ['製造開始','製造中','テスト中','梱包中'];
+        const options = stages.filter(k => s.counts[k] > 0).map(k => '<option>' + k + '</option>').join('');
+        document.getElementById('mf-content').classList.toggle('mf-add-content',mode==='add');
+        document.getElementById('mf-content').innerHTML = '<p>' + escapeHtml(c.id + ' ' + c.item) + '</p>' +
+            (mode==='add'?'<button type="button" id="mf-return-open" class="history-detail-link mf-material-switch">追加した部材の取消・返却</button>':'')+
+            '<fieldset id="mf-fields"><div class="'+(mode==='add'?'input-grid-single':'mf-form')+'">' + (mode === 'add' ?
+                '<div class="input-group"><label for="mf-item">部材名</label><input id="mf-item" list="product-list" autocomplete="off" placeholder="部材名を検索・入力"></div>' :
+                '<label>移動元<select id="mf-from">' + options + '</select></label><label>移動先<select id="mf-to"></select></label>') +
+            (mode==='add'?'<div class="input-group"><label for="mf-quantity">数量</label>':'<label>今回移動する数量') + '<input id="mf-quantity" type="number" inputmode="decimal" min="1" step="' + (mode === 'add' ? 'any' : '1') + '" value="1">'+(mode==='add'?'</div>':'</label>')+'</div>' +
+            '<div id="mf-returns"></div>'+(mode==='add'?'<div class="input-group mf-add-reason"><label for="mf-reason">理由／備考</label><input id="mf-reason" maxlength="500" placeholder="追加の理由を入力してください"></div>':'<label class="mf-label">理由・返却できない部材の説明<textarea id="mf-reason" maxlength="500" rows="3" placeholder="キャンセル時は入力してください。後日、製造詳細から確認できます。"></textarea></label>')+'</fieldset>' +
+            '<div id="mf-preview" aria-live="polite"></div><p id="mf-message" role="status"></p>' +
+            '<div class="mf-card-actions"><button class="primary-btn" id="mf-preview-button" type="button">変更内容を確認</button><button class="primary-btn" id="mf-submit" type="button" hidden>この内容で確定</button><button class="primary-btn outline-btn" id="mf-edit" type="button" hidden>入力へ戻る</button></div>';
+        if(mode==='add')initQuickSearchButtons(document.getElementById('mf-fields'));
+        if (mode !== 'add') {
+            const updateTarget = () => {
+                const from = document.getElementById('mf-from').value;
+                const all = [...stages,'完了'];
+                const active = currentMasters['M_ステータス'] || [];
+                document.getElementById('mf-to').innerHTML = [...all.filter(k=>k!==from),'キャンセル']
+                    .filter(k => active.some(r => r['対象機能'] === '製造' && r['ステータス名称'] === k && r['使用FLG'] == 1))
+                    .map(k => '<option>' + k + '</option>').join('');
+                document.getElementById('mf-quantity').value = s.counts[from];
+                mfRenderReturns_();
+            };
+            document.getElementById('mf-from').onchange = updateTarget;
+            document.getElementById('mf-to').onchange = mfRenderReturns_;
+            document.getElementById('mf-quantity').oninput = mfRenderReturns_;
+            updateTarget();
+            if(mfUi_.preset){
+                const p=mfUi_.preset;
+                if([...document.getElementById('mf-from').options].some(o=>o.value===p.from))document.getElementById('mf-from').value=p.from;
+                updateTarget();document.getElementById('mf-to').value=p.to;document.getElementById('mf-quantity').value=p.quantity;mfRenderReturns_();
+                document.getElementById('mf-from').parentElement.hidden=true;document.getElementById('mf-to').parentElement.hidden=true;
+                document.querySelector('#mf-content > p').textContent=c.item+' ／ 対象の工程：'+p.from;
+            }
+        }
+        mfBindEditor_();
+    }
+
+    function mfRenderExtraReturn_() {
+        const c=mfUi_.context,root=document.getElementById('mf-content');
+        const options=(c.extraReturns||[]).filter(row=>row.available>0);
+        root.classList.add('mf-add-content');
+        root.innerHTML='<p>'+escapeHtml(c.id+' '+c.item)+'</p><button type="button" id="mf-add-open" class="history-detail-link mf-material-switch">部材追加へ戻る</button>';
+        if(!c.remaining||!options.length){
+            const message=document.createElement('p');message.textContent=!c.remaining?'全数の処理が終了した製造は対象外です。':'返却できる追加部材はありません。';root.appendChild(message);
+            document.getElementById('mf-add-open').hidden=!c.remaining;
+            document.getElementById('mf-add-open').onclick=()=>{mfUi_.mode='add';document.getElementById('mf-title').textContent='部材追加';mfRenderEditor_();};return;
+        }
+        root.insertAdjacentHTML('beforeend','<p class="mf-return-help">製造数量と工程は変えず、選んだ追加部材だけを在庫へ戻します。</p><fieldset id="mf-fields"><div class="input-grid-single"><div class="input-group"><label for="mf-extra-output">取消・返却する追加履歴</label><select id="mf-extra-output">'+options.map(row=>'<option value="'+escapeHtml(row.id)+'">'+escapeHtml(formatDate(row.date,'short')+' '+row.item+' ／ 返却可能 '+row.available+'個 ／ 単価 '+historyMoney_(row.unit))+'</option>').join('')+'</select><p id="mf-extra-reason" class="mf-return-help"></p></div><div class="input-group"><label for="mf-quantity">返却数量</label><input type="number" id="mf-quantity" min="0" step="any" inputmode="decimal"></div><div class="input-group"><label for="mf-reason">取消・返却の理由</label><input id="mf-reason" maxlength="500" placeholder="誤って追加したため、など"></div><label class="mf-unused"><input type="checkbox" id="mf-unused"><span>未使用で、在庫へ戻せる部材です。使用済み・破損した部材は返却しません。</span></label></div></fieldset><div id="mf-preview" aria-live="polite"></div><p id="mf-message" role="status"></p><div class="mf-card-actions"><button type="button" class="primary-btn" id="mf-preview-button">返却内容を確認</button><button type="button" class="primary-btn" id="mf-submit" hidden>この内容で返却</button><button type="button" class="primary-btn outline-btn" id="mf-edit" hidden>入力へ戻る</button></div>');
+        const select=document.getElementById('mf-extra-output');
+        const update=()=>{const row=options.find(row=>row.id===select.value);document.getElementById('mf-quantity').value=row.available;document.getElementById('mf-quantity').max=row.available;document.getElementById('mf-extra-reason').textContent='追加時の理由：'+(row.reason||'記録なし');};
+        select.onchange=update;update();mfBindEditor_();
+    }
+
+    function mfBindEditor_() {
+        const returnButton=document.getElementById('mf-return-open'),addButton=document.getElementById('mf-add-open');
+        if(returnButton)returnButton.onclick=()=>{if(!mfUi_.busy)mfOpen_(mfUi_.context.id,'return-extra');};
+        if(addButton)addButton.onclick=()=>{if(!mfUi_.busy){mfUi_.mode='add';document.getElementById('mf-title').textContent='部材追加';mfUi_.preview=null;mfUi_.request=null;mfRenderEditor_();}};
+        document.getElementById('mf-preview-button').onclick = mfPreviewChange_;
+        document.getElementById('mf-submit').onclick = mfSubmit_;
+        document.getElementById('mf-edit').onclick = () => {
+            if (mfUi_.busy) return;
+            mfUi_.preview=null; mfUi_.request=null;
+            document.getElementById('mf-fields').disabled=false;
+            document.getElementById('mf-preview').textContent='';
+            document.getElementById('mf-preview-button').hidden=false;
+            document.getElementById('mf-submit').hidden=true;
+            document.getElementById('mf-edit').hidden=true;
+        };
+    }
+
+    function mfRenderReturns_() {
+        const target = document.getElementById('mf-returns');
+        if (document.getElementById('mf-to')?.value !== 'キャンセル') { target.textContent=''; return; }
+        const qty = Number(document.getElementById('mf-quantity').value);
+        target.innerHTML = '<p>未使用で在庫へ戻せる数量だけを確認してください。加工・破損した分は戻しません。追加部材は初期値0です。</p>' +
+            mfUi_.context.parts.map(p => '<label class="mf-return-label">' + escapeHtml(p.item) + '（返却可能 ' + escapeHtml(String(p.available)) + '）' +
+                '<input type="number" class="mf-return" min="0" step="any" max="' + escapeHtml(String(p.available)) + '" data-item="' + escapeHtml(p.item) + '" value="' +
+                Math.max(0,Math.min(p.available-p.extra, p.perUnit*(Number.isFinite(qty)?qty:0))) + '"></label>').join('');
+    }
+
+    async function mfPreviewChange_() {
+        if (mfUi_.busy) return;
+        mfUi_.busy=true;
+        const button=document.getElementById('mf-preview-button'); setButtonBusy_(button,true,'確認中…');
+        const msg=document.getElementById('mf-message'); msg.textContent='計算中...';
+        try {
+            const c=mfUi_.context, quantity=Number(document.getElementById('mf-quantity').value), reason=document.getElementById('mf-reason').value.trim();
+            const request={id:c.id,rev:c.state.rev,requestId:mfRequestId_(),kind:mfUi_.mode,quantity,reason};
+            if(mfUi_.preset?.note!==undefined)request.note=mfUi_.preset.note;
+            if(mfUi_.mode==='add') request.item=document.getElementById('mf-item').value.trim();
+            else if(mfUi_.mode==='return-extra'){
+                request.outputId=document.getElementById('mf-extra-output').value;
+                request.unusedConfirmed=document.getElementById('mf-unused').checked;
+            }
+            else {
+                request.from=document.getElementById('mf-from').value;request.to=document.getElementById('mf-to').value;
+                request.returns=[...document.querySelectorAll('#mf-returns .mf-return')].map(el=>({item:el.dataset.item,quantity:Number(el.value)}));
+            }
+            const response=await fetchAPI('previewManufacturing',{change:request});
+            if(response.status!=='success')throw Error(response.message||'変更内容を計算できませんでした。');
+            mfUi_.request=request;mfUi_.preview=response.data;
+            document.getElementById('mf-preview').textContent=mfPreviewText_(response.data);
+            document.getElementById('mf-fields').disabled=true;
+            button.hidden=true;document.getElementById('mf-submit').hidden=false;document.getElementById('mf-edit').hidden=false;
+            msg.textContent='まだ保存していません。数量・原価への影響を確認してください。';
+        }catch(error){msg.textContent=mfErrorText_(error.message);}finally{mfUi_.busy=false;setButtonBusy_(button,false);}
+    }
+
+    function mfPreviewText_(p) {
+        return p.label + '\n' + Object.entries(p.counts).filter(([,n])=>n>0).map(([k,n])=>k+' '+n+'個').join(' ／ ') +
+            (p.receipts?.length?'\n'+p.receipts.map(r=>'入庫：'+r.quantity+'個 ／ 単価：'+historyMoney_(r.unit)).join('\n'):p.label==='部材追加'?'\n追加後の予定単価：'+historyMoney_(p.unit):p.kind==='return-extra'?'\n未完成'+p.remaining+'個の予定単価：'+historyMoney_(p.previousUnit)+' → '+historyMoney_(p.unit)+'\n完成済みの入庫単価は変更しません。':'') + (p.returns?.length ? '\n返却：'+p.returns.map(r=>r.item+' '+r.quantity+'個（'+historyMoney_(r.amount)+'）').join('、'):'')+
+            (p.adjustment ? '\n帳簿の雑費へ'+historyMoney_(p.adjustment)+'を記録します。'+(p.adjustment<0?'費用の減額です。':'製造ロス・端数等の調整です。'):'')+
+            (p.balance<0?'\n完成済み単価を維持し、負の残額は原価調整として扱います。':'')+(p.reason?'\n理由：'+p.reason:'');
+    }
+
+    async function mfSubmit_() {
+        if(mfUi_.busy||!mfUi_.request||!mfUi_.preview)return;
+        mfUi_.busy=true;
+        const button=document.getElementById('mf-submit');setButtonBusy_(button,true,'保存中…');
+        try{
+            const r=await fetchAPI('changeManufacturing',{change:mfUi_.request,confirmation:mfUi_.preview.confirmation});
+            if(r.status==='rejected'){
+                mfUi_.request=null;mfUi_.preview=null;
+                if(document.getElementById('mf-fields')){
+                    document.getElementById('mf-fields').disabled=false;
+                    document.getElementById('mf-preview-button').hidden=false;
+                    document.getElementById('mf-preview').textContent='';document.getElementById('mf-edit').hidden=true;
+                }
+                document.getElementById('mf-submit').hidden=true;
+                document.getElementById('mf-message').textContent=mfErrorText_(r.message)+' この操作はまだ保存していません。';
+                return;
+            }
+            mfSync_(r);
+            if(r.status!=='success'&&r.status!=='review')throw Error(r.message||'更新できませんでした。');
+            if(r.status==='success'){
+                const message=mfUi_.request.kind==='add'?'部材を追加しました':mfUi_.request.kind==='return-extra'?'追加部材を返却しました':'変更を保存しました';
+                mfUi_.busy=false;mfClose_();showToast(message);
+            }else mfRenderRecovery_(r.message,true);
+        }catch(error){mfRenderRecovery_('通信結果を確認できません。'+error.message,true);}
+        finally{mfUi_.busy=false;setButtonBusy_(button,false);}
+    }
+
+    function mfRenderRecovery_(message,canResume,preview) {
+        const root=document.getElementById('mf-content');
+        root.innerHTML='<p role="status"></p>'+(preview?'<pre class="mf-preview-text"></pre>':'')+
+            (canResume?'<p>同じ操作を新しく登録しないでください。未処理部分だけを照合して再開します。</p><button type="button" id="mf-resume" class="primary-btn">再開する</button>':'');
+        root.querySelector('[role="status"]').textContent=message||'更新しました。';
+        root.querySelector('[role="status"]').tabIndex=-1;
+        root.querySelector('[role="status"]').focus();
+        if(preview)root.querySelector('pre').textContent=mfPreviewText_(preview);
+        if(canResume)root.querySelector('#mf-resume').onclick=async()=>{
+            if(mfUi_.busy)return;mfUi_.busy=true;const button=root.querySelector('#mf-resume');setButtonBusy_(button,true,'確認中…');
+            try{
+                const r=await fetchAPI('resumeManufacturing',{id:mfUi_.context.id,execute:true});mfSync_(r);
+                mfRenderRecovery_(r.message,r.status==='pending',r.data);
+                if(r.status==='success')showToast('処理結果を確認しました');
+            }catch(error){mfRenderRecovery_('確認できませんでした。数量・金額を再入力せず、製造ID '+mfUi_.context.id+' とこの内容を報告してください：'+error.message,false);}
+            finally{mfUi_.busy=false;setButtonBusy_(button,false);}
+        };
+    }
+
+    function mfClose_() {
+        if(mfUi_.busy)return;
+        ++mfUi_.sequence;
+        mfUi_.preview=null;mfUi_.request=null;
+        document.getElementById('manufacturing-modal')?.classList.remove('active');
+        if(mfUi_.opener?.isConnected)mfUi_.opener.focus();
+    }
+
+    function setupManufacturing_() {
+        const modal=document.getElementById('manufacturing-modal');if(!modal)return;
+        document.getElementById('mf-close').onclick=mfClose_;
+        modal.addEventListener('click',event=>{if(event.target===modal)mfClose_();});
+        modal.addEventListener('keydown',event=>{
+            if(event.key==='Escape'){event.preventDefault();event.stopPropagation();mfClose_();}
+            if(event.key==='Tab'){
+                const nodes=[...modal.querySelectorAll('button,input,select,textarea')].filter(el=>!el.disabled&&!el.closest('[hidden]')&&el.getClientRects().length);
+                if(!nodes.length)return;
+                const first=nodes[0],last=nodes[nodes.length-1];
+                if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
+                else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+            }
+        });
+    }
+
     function historyMoney_(value) {
         if (value === '' || value === undefined || value === null || !Number.isFinite(Number(value))) return '未記録';
         return '¥' + Number(value).toLocaleString('ja-JP', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
@@ -6767,6 +7186,16 @@ document.addEventListener('DOMContentLoaded', async () => {
             lines.push('発送方法：' + (row['発送方法'] || '未記録'), '送料：' + historyMoney_(row['送料']));
         }
         if (type === 'manufacturing') {
+            const s = row['工程別数量'] && typeof mfClientState_ === 'function' ? mfClientState_(row) : null;
+            if (s) {
+                if (s.invalid) return ['工程別数量：要確認'];
+                lines.push('工程内訳：' + Object.entries(s.counts).filter(([,n]) => n > 0).map(([k,n]) => k + ' ' + n + '個').join('／'));
+                const remain = ['製造開始','製造中','テスト中','梱包中'].reduce((n,k) => n+(s.counts[k] || 0),0);
+                if (remain) lines.push('未完成分の予定単価：' + historyMoney_(row['単価']));
+                if (s.counts['完了']) lines.push('完成済み平均単価：' + historyMoney_((s.finances?.completed || 0) / 100 / s.counts['完了']));
+                if (s.finances?.adjustment) lines.push('製造ロス・原価調整：' + historyMoney_(s.finances.adjustment / 100));
+                return lines;
+            }
             lines.push('製造単価：' + historyMoney_(row['単価']));
             lines.push('製造原価合計：' + historyMoney_(row['単価'] !== '' && row['単価'] != null && quantity > 0 ? Number(row['単価']) * quantity : null));
         }
@@ -6826,8 +7255,18 @@ document.addEventListener('DOMContentLoaded', async () => {
                 html += '<button type="button" class="history-detail-link" id="purchase-correction-open">数量・仕入総額を訂正</button><p>未使用の入庫か確認してから訂正します。</p>';
             }
             if (type === 'manufacturing') {
+                if (data.manufacturing) {
+                    const m=data.manufacturing;
+                    html += '<h3>原価の配分と帳簿記録</h3><p>引当部材費：'+escapeHtml(historyMoney_(m.input))+' ／ 返却部材費：'+escapeHtml(historyMoney_(m.returned))+
+                        '<br>完成品へ配分済み：'+escapeHtml(historyMoney_(m.completed))+' ／ '+(m.remaining?'未完成分の残額：':'終了時の差額：')+escapeHtml(historyMoney_(m.balance))+
+                        '<br>製造ロス・原価調整：'+escapeHtml(historyMoney_((m.state.adjustment||0)/100))+'</p>'+
+                        '<p>追加部材費は未完成分で平均配分します。破損・加工済みの部材は返却しません。完成品に配分済みの原価は入庫時点で確定しています。</p>';
+                    if(m.pending)html+='<p role="status">処理結果の確認が必要です。製造カードから確認してください。</p>';
+                    html += '<h3>開始時のBOM</h3><ul>'+m.state.bom.map(b=>'<li>'+escapeHtml(b.item)+'：1個あたり '+escapeHtml(String(b.quantity))+'</li>').join('')+'</ul>';
+                }
                 html += '<h3>実際の部材引当・取消記録</h3><p>出庫はマイナス、返却はプラスで表示します。現在のBOMとは別の記録です。</p>';
                 html += data.materials.length ? '<div class="detail-table-wrap"><table><thead><tr><th>部材・区分</th><th>数量</th><th>単価</th><th>元ロット</th></tr></thead><tbody>' + data.materials.map(material => '<tr><td>' + escapeHtml(material['品名']) + '<br>' + escapeHtml(material['区分']) + '</td><td>' + escapeHtml(String(material['数量'])) + '</td><td>' + escapeHtml(historyMoney_(material['単価'])) + '</td><td>' + escapeHtml(material['引当元管理ID'] || '未記録') + '</td></tr>').join('') + '</tbody></table></div>' : '<p>引当記録が見つかりません。未使用と断定するものではありません。</p>';
+                if(data.manufacturing)html+='<h3>部材追加・返却の理由</h3>'+data.materials.filter(r=>r['備考']).map(r=>'<p>'+escapeHtml(formatDate(r['入出庫日'],'short'))+' '+escapeHtml(r['品名'])+' '+escapeHtml(String(r['数量']))+'個：'+escapeHtml(String(r['備考']).replace(/^MF_RETURN:[^\n]*\n/,''))+'</p>').join('');
                 html += '<h3>現在のBOM（当時の構成を保証しません）</h3>';
                 html += data.bom.length ? '<ul>' + data.bom.map(part => '<li>' + escapeHtml(part['部品']) + '：製品1個あたり ' + escapeHtml(String(part['数量'])) + '個</li>').join('') + '</ul>' : '<p>現在のBOMに登録がありません。</p>';
             }

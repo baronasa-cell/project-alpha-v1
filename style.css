@@ -4173,7 +4173,8 @@ th.sticky-col {
 .feedback-busy ion-icon { flex: 0 0 auto; font-size: 18px; }
 .feedback-busy span { white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) {
-    .toast, .toast-persistent, .feedback-busy .spinning { animation: none; }
+    /* 保存中の小さな回転表示は、処理の継続を伝えるため維持する。 */
+    .toast, .toast-persistent { animation: none; }
 }
 
 @keyframes toast-in {

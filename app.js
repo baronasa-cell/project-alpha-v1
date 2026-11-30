@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.11.30.1'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.11.30.7'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -2335,7 +2335,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (sheet !== 'T_製造') fields.push([sheet === 'T_販売' ? '販売総額' : '合計金額', money(data.price)]);
         if (sheet === 'T_仕入' || sheet === 'T_経費') fields.push([sheet === 'T_仕入' ? '仕入先' : '購入先', text(data.vendor)]);
         if (sheet === 'T_経費') fields.push(['仕訳', text(data.account)]);
-        if (sheet === 'T_販売') fields.push(['売先', text(data.buyer)], ['発送方法', text(data.shipping)], ['送料', money(data.shippingCost)]);
+        if (sheet === 'T_販売') fields.push(['売先', text(data.buyer)], ['発送方法', text(data.shipping)], ['送料', mode==='update'&&data.shippingCost===undefined?'未確認':money(data.shippingCost)]);
         fields.push([mode === 'new' ? 'ステータス' : 'ステータス変更', mode === 'new' ? text(data.status) : text(oldStatus) + ' → ' + text(data.status)]);
         let notice = '確定すると、この内容を送信します。';
         if (sheet === 'T_製造' && data.mfStageOnly) notice = '工程別の数量だけを変更します。部材・在庫・原価は変更しません。';
@@ -4064,7 +4064,12 @@ document.addEventListener('DOMContentLoaded', async () => {
                 finalData.date = dateUpdates['販売開始日'];
                 finalData.buyer = dateUpdates['売先'] || btn.getAttribute('data-buyer');
                 finalData.shipping = dateUpdates['発送方法'] || btn.getAttribute('data-shipping');
-                finalData.shippingCost = parseFloat(dateUpdates['送料']) || 0;
+                // 送料はカード本文の表示であり、通常は入力欄から収集されない。
+                // 確認用だけ登録済み値を使い、未取得を0円として案内しない。
+                const savedSale=lastHistoryData?.history?.['T_販売']?.find(row=>String(row['販売ID'])===String(id));
+                const shippingValue=dateUpdates['送料']??savedSale?.['送料'];
+                const shippingAmount=shippingValue===undefined||shippingValue===null||String(shippingValue).trim()===''?NaN:Number(shippingValue);
+                finalData.shippingCost=Number.isFinite(shippingAmount)?shippingAmount:undefined;
                 finalData.quantity = parseFloat(btn.getAttribute('data-quantity')) || 0;
                 finalData.price = parseFloat(btn.getAttribute('data-price')) || 0;
                 finalData.type = btn.getAttribute('data-is-personal') === 'true' ? 'personal' : 'business';
@@ -6835,12 +6840,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         const groups = stages.filter(k=>s.counts?.[k]>0), counts=Object.entries(s.counts||{}).filter(([,n])=>n>0);
         const completedUnit=s.counts?.['完了']?(s.finances?.completed||0)/100/s.counts['完了']:null;
         const mixedPrice=groups.length&&completedUnit!==null&&Math.round(completedUnit*100)!==Math.round(Number(row['単価'])*100);
+        const itemInMaster=(currentMasters['M_商品']||[]).find(item=>item['品名']===row['品名']);
+        const imageUrl=safeHttpsUrl(itemInMaster?.['画像URL']);
+        const thumbHtml=imageUrl?'<div class="product-thumb-container" style="width:30px; height:30px; margin-right:8px; border-radius:4px;"><img src="'+escapeHtml(imageUrl)+'" loading="lazy" alt=""></div>':'';
         const dateFields=[['開始','製造開始日'],['着手','製造着手日'],['テスト','テスト開始日'],['梱包','梱包開始日'],['完了','製造完了日']];
         card.innerHTML = '<div class="history-card-header"><div class="header-left"><span class="history-id">'+escapeHtml(id)+'</span></div><div class="header-right">'+
             (!s.invalid&&!pending ? (groups.length?'<button type="button" class="add-material-btn mf-add" title="部材を追加消費する"><ion-icon name="add-circle-outline"></ion-icon><span>部材追加</span></button>':'')+
                 '<button type="button" class="update-mini-btn mf-save" title="変更を保存" aria-label="変更を保存"><ion-icon name="save-outline"></ion-icon><span>保存</span></button>':'')+'</div></div>'+
-            '<div class="history-product-info"><button type="button" class="history-detail-link">'+escapeHtml(row['品名'])+'</button> 数量：'+escapeHtml(String(row['数量']))+
-            ' '+(mixedPrice?'予定単価':'単価')+'：'+escapeHtml(historyMoney_(row['単価']))+'</div>'+
+            '<div class="history-product-info">'+thumbHtml+'<span style="flex:1; min-width:0;"><button type="button" class="history-detail-link">'+escapeHtml(row['品名'])+'</button> 数量:'+escapeHtml(String(row['数量']))+
+            ' '+(mixedPrice?'予定単価':'単価')+':'+escapeHtml(row['単価']||0)+'</span></div>'+
             (s.invalid?'<p role="alert">工程別数量が不正です。製造IDを添えて報告してください。</p>':
                 (counts.length>1?'<div class="mf-counts">'+counts.map(([k,n])=>'<span>'+escapeHtml(k)+' '+n+'個</span>').join('')+'</div>':'')+
                 (mixedPrice?'<p class="mf-cost">完成済み平均単価：'+escapeHtml(historyMoney_(completedUnit))+'</p>':'')+
@@ -6976,6 +6984,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (sequence !== mfUi_.sequence) return;
                 if (result.status === 'success') { mfSync_(result); mfRenderRecovery_(result.message,false); }
                 else if (result.status === 'pending') mfRenderRecovery_(result.message,true,result.data);
+                else if (result.status === 'review') mfRenderRecovery_(mfErrorText_(result.message),false,undefined,true);
                 else throw Error(result.message || '処理結果を確認できませんでした。');
             } else mfRenderEditor_();
         } catch (error) { if (sequence === mfUi_.sequence) document.getElementById('mf-content').textContent = mfErrorText_(error.message); }
@@ -7128,19 +7137,88 @@ document.addEventListener('DOMContentLoaded', async () => {
         finally{mfUi_.busy=false;setButtonBusy_(button,false);}
     }
 
-    function mfRenderRecovery_(message,canResume,preview) {
+    function mfCanTimestampRepair_() {
+        const c=mfUi_.context,s=c?.state;
+        return c?.id==='M0214' && c.pending===true && s?.rev===1 && s.started===true &&
+            s.origin==='MF-fc70fc66-3792-434b-b1cf-3490076d13e5' && s.last?.id===s.origin;
+    }
+
+    async function mfTimestampRepairPreview_(message) {
+        if(mfUi_.busy || !mfCanTimestampRepair_())return;
+        const id=mfUi_.context.id,sequence=mfUi_.sequence,button=document.getElementById('mf-repair-preview');
+        mfUi_.busy=true;setButtonBusy_(button,true,'確認中…');
+        try{
+            const r=await fetchAPI('repairManufacturingTimestamp',{id,execute:false});
+            if(sequence!==mfUi_.sequence)return;
+            if(r.status!=='pending' || r.data?.id!==id || !/^[0-9a-f]{64}$/.test(r.data.confirmation||'') ||
+                !Array.isArray(r.data.repairs) || r.data.repairs.length>5)throw Error(r.message||'復旧内容を確認できませんでした。');
+            mfRenderTimestampRepair_(r.data,message);
+        }catch(error){
+            if(sequence===mfUi_.sequence)mfRenderRecovery_('復旧内容を確認できませんでした。'+mfErrorText_(error.message),false,undefined,true);
+        }finally{mfUi_.busy=false;setButtonBusy_(button,false);}
+    }
+
+    function mfRenderTimestampRepair_(data,backMessage) {
         const root=document.getElementById('mf-content');
+        document.getElementById('mf-title').textContent='更新日時の復旧確認';
+        root.innerHTML='<p role="status" tabindex="-1"></p><p>数量・単価・引当記録は保存計画と一致しています。数量の再引当は行いません。</p>'+
+            '<p>最終更新日を、今回の製造開始処理時の日時に修復し、在庫集計と保存結果を確認します。まだ変更していません。</p>'+
+            (data.repairs.length?'<details><summary></summary><pre class="mf-preview-text"></pre></details>':'<p>更新日時は反映済みです。集計と保存結果を確認します。</p>')+
+            '<div class="mf-card-actions"><button type="button" id="mf-repair-submit" class="primary-btn"></button><button type="button" id="mf-repair-back" class="primary-btn outline-btn">戻る</button></div>';
+        const status=root.querySelector('[role="status"]');
+        status.textContent=data.id+'：更新日時の修復対象 '+data.repairs.length+'件';status.focus();
+        if(data.repairs.length){
+            root.querySelector('summary').textContent='対象の更新日時を表示（'+data.repairs.length+'件・日本時間）';
+            const dateText=value=>{
+                const date=new Date(value);
+                if(!Number.isFinite(date.getTime()))return '確認できない日時';
+                return date.toLocaleString('ja-JP',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+            };
+            root.querySelector('pre').textContent=data.repairs.map(row=>row.id+'\n'+dateText(row.before)+' → '+dateText(row.after)).join('\n\n');
+        }
+        const submit=root.querySelector('#mf-repair-submit');
+        submit.textContent=data.repairs.length?'更新日時を修復して再開':'集計を確認して再開';
+        root.querySelector('#mf-repair-back').onclick=()=>{if(!mfUi_.busy)mfRenderRecovery_(backMessage,false,undefined,true);};
+        submit.onclick=async()=>{
+            if(mfUi_.busy)return;
+            mfUi_.busy=true;setButtonBusy_(submit,true,'保存中…');
+            const sequence=mfUi_.sequence;
+            try{
+                const r=await fetchAPI('repairManufacturingTimestamp',{id:data.id,execute:true,confirmation:data.confirmation});
+                if(sequence!==mfUi_.sequence)return;
+                if(r.status!=='success')throw Error(r.message||'復旧結果を確認できませんでした。');
+                mfSync_(r);
+                mfUi_.context.pending=false;mfUi_.context.needsReview=false;
+                mfRenderRecovery_('M0214の復旧が完了しました。更新日時と在庫集計を確認しました。',false);
+                showToast('製造の復旧が完了しました');
+            }catch(error){
+                if(sequence===mfUi_.sequence)mfRenderRecovery_('復旧結果を確認できませんでした。同じ製造を新しく登録せず、処理結果を再確認してください。'+mfErrorText_(error.message),false,undefined,true);
+            }finally{mfUi_.busy=false;setButtonBusy_(submit,false);}
+        };
+    }
+
+    function mfRenderRecovery_(message,canResume,preview,offerTimestampRepair=false) {
+        const root=document.getElementById('mf-content');
+        const repair=offerTimestampRepair && !canResume && mfCanTimestampRepair_();
+        document.getElementById('mf-title').textContent='製造の処理結果確認';
         root.innerHTML='<p role="status"></p>'+(preview?'<pre class="mf-preview-text"></pre>':'')+
-            (canResume?'<p>同じ操作を新しく登録しないでください。未処理部分だけを照合して再開します。</p><button type="button" id="mf-resume" class="primary-btn">再開する</button>':'');
-        root.querySelector('[role="status"]').textContent=message||'更新しました。';
+            (canResume?'<p>同じ操作を新しく登録しないでください。未処理部分だけを照合して再開します。</p><button type="button" id="mf-resume" class="primary-btn">再開する</button>':'')+
+            (repair?'<details><summary>不一致の詳細</summary><pre class="mf-preview-text"></pre></details><div class="mf-card-actions"><button type="button" id="mf-repair-preview" class="primary-btn">復旧内容を確認</button><button type="button" id="mf-repair-recheck" class="primary-btn outline-btn">処理結果を再確認</button></div>':'');
+        const repairError=/^復旧(?:内容|結果)を確認できませんでした。/.test(message||'');
+        root.querySelector('[role="status"]').textContent=repair&&!repairError?'M0214の保存結果に不一致が残っています。復旧内容の確認では、数量・単価・引当記録を照合します。確認だけではデータは変わりません。':message||'更新しました。';
         root.querySelector('[role="status"]').tabIndex=-1;
         root.querySelector('[role="status"]').focus();
         if(preview)root.querySelector('pre').textContent=mfPreviewText_(preview);
+        if(repair){
+            root.querySelector('details pre').textContent=message||'';
+            root.querySelector('#mf-repair-preview').onclick=()=>mfTimestampRepairPreview_(message);
+            root.querySelector('#mf-repair-recheck').onclick=()=>{if(!mfUi_.busy)mfOpen_(mfUi_.context.id,'recover');};
+        }
         if(canResume)root.querySelector('#mf-resume').onclick=async()=>{
             if(mfUi_.busy)return;mfUi_.busy=true;const button=root.querySelector('#mf-resume');setButtonBusy_(button,true,'確認中…');
             try{
                 const r=await fetchAPI('resumeManufacturing',{id:mfUi_.context.id,execute:true});mfSync_(r);
-                mfRenderRecovery_(r.message,r.status==='pending',r.data);
+                mfRenderRecovery_(r.message,r.status==='pending',r.data,r.status==='review');
                 if(r.status==='success')showToast('処理結果を確認しました');
             }catch(error){mfRenderRecovery_('確認できませんでした。数量・金額を再入力せず、製造ID '+mfUi_.context.id+' とこの内容を報告してください：'+error.message,false);}
             finally{mfUi_.busy=false;setButtonBusy_(button,false);}

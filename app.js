@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.02.1'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.02.2'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -174,6 +174,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     let shippingChangeState = { id: '', record: null, options: [], preview: null, pending: null, busy: false, sequence: 0 };
     let purchaseCorrectionState = { id: '', record: null, preview: null, pending: null, busy: false, sequence: 0 };
     const shortageTrail_ = [];
+    let displayRequestSequence_ = 0, displayAcceptedSequence_ = 0;
+    let displayCacheQueued_ = false, displayCacheWarning_ = false;
 
     try {
         // ---- 1. Event Listener Registrations (Essential UI) ----
@@ -281,10 +283,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     //* --- 利益・進捗バッジ --- */
 
     async function initSystem(scope = 'all', options = {}) {
+        const requestSequence = ++displayRequestSequence_;
         console.log(`Fetching system init data (scope: ${scope}, skipMasters: ${options.skipMasters})...`);
         try {
             const response = await fetchAPI('getInitData', { scope: scope, skipMasters: options.skipMasters });
             if (response.status === 'success') {
+                if (requestSequence < displayAcceptedSequence_) {
+                    return { historyData: { isRaw: true, rawData: lastRawData } };
+                }
+                displayAcceptedSequence_ = requestSequence;
                 updateVersionDisplay_(response.data.version);
                 // マスタの処理（二次元配列をオブジェクトに変換）
                 const masters = {};
@@ -315,14 +322,17 @@ document.addEventListener('DOMContentLoaded', async () => {
                     });
                 }
 
-                saveMastersToCache(currentMasters);
+                // 全体取得時の新しい在庫を、以前の部分取得の在庫で上書きしない。
+                if (response.data.masters?.['T_在庫集計']) lastRawData['T_在庫集計'] = response.data.masters['T_在庫集計'];
+                saveMastersToCache(currentMasters, true);
                 buildDynamicUI(currentMasters);
 
                 // 履歴データの処理（二次元配列をオブジェクトに変換し、フロント側で集計）
                 if (response.data.historyData && response.data.historyData.isRaw) {
                     // 生データをキャッシュに保持（マージ用）
                     lastRawData = Object.assign({}, lastRawData, response.data.historyData.rawData);
-                    saveHistoryToCache(lastRawData);
+                    if (response.data.historyData.rawData?.['T_在庫集計']) refreshInventoryUI();
+                    saveHistoryToCache(lastRawData, true);
 
                     const processed = processClientData(lastRawData, scope);
                     lastHistoryData = processed;
@@ -612,6 +622,7 @@ document.addEventListener('DOMContentLoaded', async () => {
      */
     function loadMastersFromCache() {
         try {
+            if (localStorage.getItem('inventory_cache_state') === 'pending') return;
             const cached = localStorage.getItem('inventory_masters_cache');
             if (cached) {
                 currentMasters = JSON.parse(cached);
@@ -623,12 +634,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
-    function saveMastersToCache(masters) {
-        try {
-            localStorage.setItem('inventory_masters_cache', JSON.stringify(masters));
-        } catch (e) {
-            console.warn("Failed to save cache:", e);
-        }
+    function saveMastersToCache(masters, fromRead = false) {
+        scheduleDisplayCache_(fromRead);
     }
 
     /**
@@ -636,6 +643,7 @@ document.addEventListener('DOMContentLoaded', async () => {
      */
     function loadHistoryFromCache() {
         try {
+            if (localStorage.getItem('inventory_cache_state') === 'pending') return false;
             const cached = localStorage.getItem('inventory_history_cache');
             if (cached) {
                 lastRawData = JSON.parse(cached);
@@ -655,11 +663,45 @@ document.addEventListener('DOMContentLoaded', async () => {
         return false;
     }
 
-    function saveHistoryToCache(rawData) {
+    function saveHistoryToCache(rawData, fromRead = false) {
+        scheduleDisplayCache_(fromRead);
+    }
+
+    // 同じ応答内の履歴・在庫・マスタ保存を一度にまとめる。業務入力は保存しない。
+    function scheduleDisplayCache_(fromRead = false) {
+        if (!fromRead) displayAcceptedSequence_ = ++displayRequestSequence_;
+        if (displayCacheQueued_) return;
+        displayCacheQueued_ = true;
+        queueMicrotask(() => {
+            displayCacheQueued_ = false;
+            persistDisplayCache_();
+        });
+    }
+
+    function persistDisplayCache_() {
         try {
-            localStorage.setItem('inventory_history_cache', JSON.stringify(rawData));
+            // 画面用の在庫を正とし、次回の履歴再取得で古い在庫へ戻らないよう揃える。
+            const stocks = currentMasters['T_在庫集計'];
+            if (Array.isArray(stocks)) {
+                const previousHeaders = lastRawData['T_在庫集計']?.[0];
+                const headers = [...new Set([...(Array.isArray(previousHeaders) ? previousHeaders : []), ...stocks.flatMap(row => Object.keys(row))])];
+                lastRawData['T_在庫集計'] = [headers, ...stocks.map(row => headers.map(key => row[key] ?? ''))];
+            }
+            const masters = JSON.stringify(currentMasters), history = JSON.stringify(lastRawData);
+            const masterChanged = localStorage.getItem('inventory_masters_cache') !== masters;
+            const historyChanged = localStorage.getItem('inventory_history_cache') !== history;
+            if (!masterChanged && !historyChanged && localStorage.getItem('inventory_cache_state') !== 'pending') return;
+            // 一方だけ保存できた場合は、次回起動で不整合な組を表示しない。
+            localStorage.setItem('inventory_cache_state', 'pending');
+            if (masterChanged) localStorage.setItem('inventory_masters_cache', masters);
+            if (historyChanged) localStorage.setItem('inventory_history_cache', history);
+            localStorage.setItem('inventory_cache_state', 'ready');
         } catch (e) {
-            console.warn("Failed to save history cache:", e);
+            console.warn('Failed to save display cache:', e);
+            if (!displayCacheWarning_) {
+                displayCacheWarning_ = true;
+                showToast('画面は更新されましたが、次回起動用の保存ができませんでした。次回は同期後の情報を確認してください。', 'error');
+            }
         }
     }
 
@@ -2707,6 +2749,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     renderAllHistory(processed);
 
                     console.timeEnd('Client:IncrementalUpdate(New)');
+                    saveHistoryToCache(lastRawData);
                 } else if ((response.data && response.data.historyData) || response.historyData) {
                     // 履歴データが含まれている場合の処理
                     const hData = response.historyData || response.data.historyData;
@@ -2719,6 +2762,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     } else {
                         refreshInventoryUI(); // 在庫一覧も更新
                     }
+                    saveHistoryToCache(lastRawData);
                 } else {
                     // 最終手段
                     await fetchHistory(refreshScope);
@@ -3365,6 +3409,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         currentMasters['T_在庫集計'][masterIdx][key] = updates[itemName];
                     }
                 }
+                saveMastersToCache(currentMasters);
 
                 // 変更内容をクリア
                 pendingStockChanges[type] = {};
@@ -3391,9 +3436,12 @@ document.addEventListener('DOMContentLoaded', async () => {
      * @param {string} scope 'all', 'purchase', 'expense', 'manufacturing', 'sales', 'inventory', 'ledger'
      */
     async function fetchHistory(scope = 'all') {
+        const requestSequence = ++displayRequestSequence_;
         try {
             const response = await fetchAPI('getHistory', { scope: scope });
             if (response.status === 'success') {
+                if (requestSequence < displayAcceptedSequence_) return;
+                displayAcceptedSequence_ = requestSequence;
                 if (response.data.isRaw) {
                     console.time('Client:MergeAndRender');
                     // 取得した部分的なデータを既存の生データにマージ
@@ -3404,6 +3452,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     lastHistoryData = processed;
                     renderAllHistory(processed);
                     refreshInventoryUI(); // 在庫一覧も更新
+                    saveHistoryToCache(lastRawData, true);
                     console.timeEnd('Client:MergeAndRender');
                 } else {
                     // フォールバック（旧形式）
@@ -3862,6 +3911,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     const processed = processClientData(lastRawData);
                     lastHistoryData = processed;
                     renderAllHistory(processed);
+                    refreshInventoryUI();
+                    saveHistoryToCache(lastRawData);
                 } else {
                     await fetchHistory('manufacturing');
                 }
@@ -4147,6 +4198,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     renderAllHistory(processed);
 
                     console.timeEnd('Client:IncrementalUpdate(Update)');
+                    saveHistoryToCache(lastRawData);
                 } else if ((response.data && response.data.historyData) || response.historyData) {
                     // 履歴データが含まれている場合の処理
                     const hData = response.historyData || response.data.historyData;
@@ -4159,6 +4211,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     } else {
                         refreshInventoryUI(); // 在庫一覧も更新
                     }
+                    saveHistoryToCache(lastRawData);
                 } else {
                     // フォールバック（少し待ってから再読み込み）
                     setTimeout(() => fetchHistory(refreshScope), 1000);
@@ -6501,6 +6554,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     renderAllHistory(processed);
                     // 在庫一覧UIを更新
                     refreshInventoryUI();
+                    saveHistoryToCache(lastRawData);
                 }
 
                 // 新規マスタ追加があった場合

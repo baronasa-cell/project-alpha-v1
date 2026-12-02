@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.01.1'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.02.1'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -173,6 +173,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     let transactionDetailOpener = null;
     let shippingChangeState = { id: '', record: null, options: [], preview: null, pending: null, busy: false, sequence: 0 };
     let purchaseCorrectionState = { id: '', record: null, preview: null, pending: null, busy: false, sequence: 0 };
+    const shortageTrail_ = [];
 
     try {
         // ---- 1. Event Listener Registrations (Essential UI) ----
@@ -5950,6 +5951,108 @@ document.addEventListener('DOMContentLoaded', async () => {
     /**
      * 製造開始画面でのBOM在庫チェック (提案対応)
      */
+    // PROP-075: フォームだけをメモリ上に退避。タップでは通信・業務登録をしない。
+    function shortageForm_(tab) {
+        return document.getElementById(tab === 'manufacturing' ? 'make-item' : 'buy-item')?.closest('.card');
+    }
+    function shortageSnapshot_(tab) {
+        return Array.from(shortageForm_(tab)?.querySelectorAll('input[id],select[id],textarea[id]') || [])
+            .filter(el => !el.id.endsWith('-choice') && el.type !== 'file')
+            .map(el => ({ id: el.id, value: el.value, checked: el.checked,
+                mode: el.dataset.quantityMode, custom: el.dataset.quantityCustomValue }));
+    }
+    function shortageRestore_(tab, fields) {
+        // 値をすべて戻してからイベントを発火し、数量と品名の途中状態で判定しない。
+        for (const field of fields) {
+            const el = document.getElementById(field.id);
+            if (!el) continue;
+            if (el.tagName === 'SELECT' && field.value && !Array.from(el.options).some(option => option.value === field.value)) el.add(new Option(field.value, field.value));
+            el.value = field.value;
+            if (el.type === 'checkbox' || el.type === 'radio') el.checked = field.checked;
+            for (const [key, value] of [['quantityMode', field.mode], ['quantityCustomValue', field.custom]]) {
+                if (value === undefined) delete el.dataset[key]; else el.dataset[key] = value;
+            }
+            syncQuantityChoice_(el);
+        }
+        for (const field of fields) {
+            const el = document.getElementById(field.id);
+            if (!el || el.id.includes('quantity')) continue;
+            el.dispatchEvent(new Event('input'));
+            el.dispatchEvent(new Event('change'));
+        }
+        if (tab === 'manufacturing') updateBOMCheck(document.getElementById('make-item').value, document.getElementById('make-quantity').value);
+    }
+    function shortageBusy_() {
+        return ['make-submit', 'buy-submit'].some(id => document.getElementById(id)?.disabled);
+    }
+    function shortageNotices_() {
+        document.querySelectorAll('.shortage-return').forEach(el => el.remove());
+        const frame = shortageTrail_.at(-1);
+        if (!frame) return;
+        for (const tab of ['manufacturing', 'purchase']) {
+            const card = shortageForm_(tab);
+            if (!card) continue;
+            const box = document.createElement('div'); box.className = 'shortage-return';
+            const text = document.createElement('span'); text.textContent = '元の製造入力を保持中：' + frame.item;
+            const button = document.createElement('button'); button.type = 'button'; button.textContent = '元の製造に戻る';
+            button.addEventListener('click', () => {
+                if (shortageBusy_()) return showToast('登録処理が終わってから戻ってください。', 'error');
+                if (!confirm('補充画面を閉じ、元の製造入力に戻ります。未登録の補充入力は残りません。戻りますか？')) return;
+                shortageTrail_.pop();
+                if (frame.target !== 'manufacturing') shortageRestore_(frame.target, frame.destination);
+                shortageRestore_('manufacturing', frame.source);
+                document.querySelector('.nav-item[data-target="manufacturing"]')?.click();
+                shortageNotices_();
+                shortageForm_('manufacturing')?.scrollIntoView({ block: 'start' });
+            });
+            box.append(text, button); card.prepend(box);
+        }
+    }
+    function openShortage_(componentName) {
+        if (shortageBusy_()) return showToast('登録処理が終わってから操作してください。', 'error');
+        const item = document.getElementById('make-item').value;
+        const qty = Number(document.getElementById('make-quantity').value);
+        const bom = (currentMasters['M_BOM'] || []).find(row => row['品名'] === item && row['部品'] === componentName);
+        const stock = (currentMasters['T_在庫集計'] || []).find(row => row['品名'] === componentName);
+        const missing = Number(bom?.['数量']) * qty - (Number(stock?.['現在庫数']) || 0);
+        if (!bom || !Number.isFinite(missing) || missing <= 0) {
+            updateBOMCheck(item, String(qty));
+            return showToast('不足状況が変わりました。表示を確認してください。');
+        }
+        const product = (currentMasters['M_商品'] || []).find(row => row['品名'] === componentName);
+        const category = String(product?.['カテゴリ'] || '').trim();
+        const target = ['商品', 'パーツ2'].includes(category) ? 'manufacturing' : ['パーツ', '単体商品'].includes(category) ? 'purchase' : null;
+        if (!target) return showToast('この部材の補充先を判定できません。商品マスタを確認してください。', 'error');
+        if (target === 'manufacturing' && !(currentMasters['M_BOM'] || []).some(row => row['品名'] === componentName)) {
+            return showToast('この部材のBOMが未設定です。商品マスタ・BOMを確認してください。', 'error');
+        }
+        const quantity = Math.ceil(missing);
+        if (!Number.isSafeInteger(quantity) || quantity < 1) return showToast('不足数量を確認してください。', 'error');
+        const destination = shortageSnapshot_(target);
+        if (target !== 'manufacturing' && destination.some(field => /^(buy-item|buy-note|buy-vendor|buy-price|buy-payment|buy-quantity)$/.test(field.id) && field.value && field.value !== '0')) {
+            if (!confirm('仕入画面の入力を一時退避して補充入力を開きます。元の製造に戻ると仕入画面の元の入力も復元します。続けますか？')) return;
+        }
+        shortageTrail_.push({ item, target, source: shortageSnapshot_('manufacturing'), destination });
+        // 仕入先・価格など、別商品の入力を補充登録へ流用しない。
+        if (target === 'purchase') {
+            shortageForm_(target).querySelectorAll('input,select,textarea').forEach(el => {
+                if (el.type === 'date' || el.type === 'button' || el.type === 'file') return;
+                if (el.type === 'radio' || el.type === 'checkbox') return;
+                el.value = ''; if (el.dataset.quantitySelect) syncQuantityChoice_(el, true);
+            });
+        } else {
+            document.getElementById('make-note').value = '';
+        }
+        // 履歴自動補完は使用せず、確実に不足部材と不足数だけを引き継ぐ。
+        const id = target === 'manufacturing' ? 'make-item' : 'buy-item';
+        document.querySelector('.nav-item[data-target="' + target + '"]')?.click();
+        const itemInput = document.getElementById(id);
+        if (itemInput?.tagName === 'SELECT' && !Array.from(itemInput.options).some(option => option.value === componentName)) itemInput.add(new Option(componentName, componentName));
+        setElementValue(id, componentName);
+        setElementValue(target === 'manufacturing' ? 'make-quantity' : 'buy-quantity', String(quantity));
+        shortageNotices_(); shortageForm_(target)?.scrollIntoView({ block: 'start' });
+    }
+
     function updateBOMCheck(itemName, targetQtyStr) {
         const container = document.getElementById('bom-check-container');
         const resultList = document.getElementById('bom-check-result');
@@ -5989,11 +6092,20 @@ document.addEventListener('DOMContentLoaded', async () => {
             const itemDiv = document.createElement('div');
             itemDiv.className = 'bom-item-status';
             itemDiv.innerHTML = `
-                <span class="bom-item-name">${componentName}</span>
+                <span class="bom-item-name">${escapeHtml(componentName)}</span>
                 <span class="bom-item-qty ${isOk ? 'ok' : 'ng'}">
                     ${totalNeeded} / 在庫:${currentStock}
                 </span>
             `;
+            if (!isOk) {
+                const name = itemDiv.querySelector('.bom-item-name');
+                const button = document.createElement('button');
+                button.type = 'button'; button.className = 'bom-shortage-link';
+                button.textContent = componentName + ' ›';
+                button.setAttribute('aria-label', componentName + 'の不足を補充する');
+                button.addEventListener('click', () => openShortage_(componentName));
+                name.replaceWith(button);
+            }
             resultList.appendChild(itemDiv);
         });
 
@@ -6001,7 +6113,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         summary.className = `bom-status-summary ${allOk ? 'ok' : 'ng'}`;
         summary.innerHTML = allOk ?
             '<ion-icon name="checkmark-circle" style="vertical-align: middle; margin-right: 4px;"></ion-icon> 在庫はすべて足りています' :
-            '<ion-icon name="warning-outline" style="vertical-align: middle; margin-right: 4px;"></ion-icon> 一部の部品が不足しています';
+            '<ion-icon name="warning-outline" style="vertical-align: middle; margin-right: 4px;"></ion-icon> 不足部材名をタップして補充できます';
         resultList.appendChild(summary);
     }
 

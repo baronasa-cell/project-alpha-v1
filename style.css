@@ -4666,6 +4666,41 @@ th.sticky-col {
     text-align: right;
 }
 
+.bom-shortage-link {
+    flex: 1;
+    min-width: 0;
+    padding: 10px 8px 10px 0;
+    border: 0;
+    background: transparent;
+    color: var(--dark-green);
+    font: inherit;
+    text-align: left;
+    overflow-wrap: anywhere;
+    text-decoration: underline;
+    cursor: pointer;
+}
+.shortage-return {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 16px;
+    padding: 12px;
+    border: 1px solid var(--accent-green);
+    border-radius: 12px;
+    font-size: 12px;
+}
+.shortage-return span { flex: 1 1 160px; overflow-wrap: anywhere; }
+.shortage-return button {
+    padding: 10px 12px;
+    background: transparent;
+    color: var(--dark-green);
+    border: 1px solid currentColor;
+    border-radius: 8px;
+    font: inherit;
+    cursor: pointer;
+}
+
 .bom-item-qty.ok {
     background: rgba(22, 163, 74, 0.1);
     color: var(--accent-green);

@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.02.2'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.03.3'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -2373,6 +2373,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         const money = value => text(value) === '未入力' ? '未入力' : Number(value).toLocaleString('ja-JP', { maximumFractionDigits: 20 }) + '円';
         const fields = [];
         if (id) fields.push(['取引ID', String(id)]);
+        if (sheet === 'T_製造' && mode === 'update' && data.mfDateOnly) {
+            fields.push(['品名', text(data.item)]);
+            for (const change of data.mfDateChanges) fields.push([change.label+'（変更前）',change.before||'未設定'],[change.label+'（変更後）',change.after||'未設定']);
+            if (data.noteChanged) fields.push(['備考', text(data.note)]);
+            return { title:'製造日付の訂正', fields, notice:'工程日付'+(data.noteChanged?'と備考':'')+'を訂正します。数量・工程・在庫・単価・帳簿は変更しません。', submit:'この内容で訂正' };
+        }
         fields.push(['品名', text(data.item)], ['数量', text(data.quantity) === '未入力' ? '未入力' : text(data.quantity) + '個']);
         fields.push([({ 'T_仕入': '仕入日', 'T_経費': '注文日', 'T_製造': '製造開始日', 'T_販売': '販売開始日' })[sheet] || '日付', text(data.date)]);
         if (sheet !== 'T_製造') fields.push([sheet === 'T_販売' ? '販売総額' : '合計金額', money(data.price)]);
@@ -2380,6 +2386,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (sheet === 'T_経費') fields.push(['仕訳', text(data.account)]);
         if (sheet === 'T_販売') fields.push(['売先', text(data.buyer)], ['発送方法', text(data.shipping)], ['送料', mode==='update'&&data.shippingCost===undefined?'未確認':money(data.shippingCost)]);
         fields.push([mode === 'new' ? 'ステータス' : 'ステータス変更', mode === 'new' ? text(data.status) : text(oldStatus) + ' → ' + text(data.status)]);
+        for (const change of data.mfDateChanges || []) fields.push([change.label, (change.before||'未設定')+' → '+(change.after||'未設定')]);
         let notice = '確定すると、この内容を送信します。';
         if (sheet === 'T_製造' && data.mfStageOnly) notice = '工程別の数量だけを変更します。部材・在庫・原価は変更しません。';
         else if (data.status === 'キャンセル') notice = '関連する在庫の取消処理を行います。';
@@ -2397,7 +2404,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function confirmTransaction_(sheet, mode, data, oldStatus = '', id = '') {
         if (transactionConfirmationState_) return false;
-        if (!shouldConfirmTransaction_(currentMasters, sheet, mode, data.status, oldStatus)) return true;
+        if (!(sheet === 'T_製造' && mode === 'update' && data.mfDateChanges?.length) && !shouldConfirmTransaction_(currentMasters, sheet, mode, data.status, oldStatus)) return true;
         const details = transactionConfirmationDetails_(sheet, mode, data, oldStatus, id);
         const modal = document.getElementById?.('transaction-confirm-modal');
         const get = key => document.getElementById('transaction-confirm-' + key);
@@ -6997,6 +7004,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (_) { return { invalid:true }; }
     }
 
+    function mfStartDay_(value) {
+        if (!value) return '';
+        const plain = String(value).match(/^(\d{4})[-/](\d{2})[-/](\d{2})$/);
+        if (plain) return plain.slice(1).join('-');
+        const time = new Date(value).getTime();
+        return Number.isFinite(time) ? new Date(time + 9*60*60*1000).toISOString().slice(0,10) : '';
+    }
+
     function mfCard_(row) {
         const card = document.createElement('div');
         card.className = 'history-card glass-card mf-card';
@@ -7018,7 +7033,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             (s.invalid?'<p role="alert">工程別数量が不正です。製造IDを添えて報告してください。</p>':
                 (counts.length>1?'<div class="mf-counts">'+counts.map(([k,n])=>'<span>'+escapeHtml(k)+' '+n+'個</span>').join('')+'</div>':'')+
                 (mixedPrice?'<p class="mf-cost">完成済み平均単価：'+escapeHtml(historyMoney_(completedUnit))+'</p>':'')+
-                '<div class="process-dates-grid mf-dates">'+dateFields.map(([label,key])=>'<div class="date-input-mini"><label>'+label+'</label><div class="static-value">'+escapeHtml(formatDate(row[key],'short'))+'</div></div>').join('')+'</div>'+
+                '<div class="process-dates-grid mf-dates">'+dateFields.map(([label,key])=>'<div class="date-input-mini"><label>'+label+'</label>'+(['製造着手日','テスト開始日','梱包開始日'].includes(key)&&!pending?'<input type="date" class="mf-date-input'+(key==='製造着手日'?' mf-start-date':'')+'" data-field="'+key+'" aria-label="'+label+'日" value="'+escapeHtml(mfStartDay_(row[key]))+'">':'<div class="static-value">'+escapeHtml(formatDate(row[key],'full'))+'</div>')+'</div>').join('')+'</div>'+
                 (groups.length&&!pending?'<div class="mf-inline-controls'+(groups.length>1?' has-source':'')+'"><label'+(groups.length>1?'':' hidden')+'>対象の工程<select class="mf-card-from">'+groups.map(k=>'<option>'+k+'</option>').join('')+'</select></label><label>ステータス<select class="mf-card-to"></select></label><label>数量<input class="mf-card-quantity" type="number" min="1" step="1" inputmode="numeric"></label></div>':'<p>'+escapeHtml(row['ステータス'])+'</p>')+
                 (pending?'<p>処理結果の確認が必要です。同じ操作を新しく登録しないでください。</p>':'')+
                 '<button type="button" class="history-detail-link mf-recover"'+(pending?'':' hidden')+'>処理結果を確認</button>'+
@@ -7047,10 +7062,21 @@ document.addEventListener('DOMContentLoaded', async () => {
         const save=card.querySelector('.mf-save'),message=card.querySelector('.mf-card-message');
         if(save.disabled||mfUi_.busy||mfUi_.inlineBusy)return;
         setButtonBusy_(save,true,'保存中…');mfUi_.inlineBusy=true;
-        let submitted=false;
+        let submitted=false, dateCorrectionSent=false;
         try{
             const s=mfClientState_(row),from=card.querySelector('.mf-card-from')?.value,to=card.querySelector('.mf-card-to')?.value,
                 quantity=Number(card.querySelector('.mf-card-quantity')?.value),note=card.querySelector('.mf-note').value,id=String(row['製造ID']);
+            const dateChanges=[...card.querySelectorAll('.mf-date-input')].filter(input=>input.value!==mfStartDay_(row[input.dataset.field]))
+                .map(input=>({field:input.dataset.field,label:input.getAttribute('aria-label'),before:mfStartDay_(row[input.dataset.field]),after:input.value}));
+            const dates=Object.fromEntries(dateChanges.map(change=>[change.field,change.after]));
+            if(dateChanges.length&&(!from||to===from)){
+                const confirmation=confirmTransaction_('T_製造','update',{item:row['品名'],mfDateOnly:true,mfDateChanges:dateChanges,note,noteChanged:note!==String(row['備考']||'')},row['ステータス'],id);
+                if(!(typeof confirmation==='boolean'?confirmation:await confirmation))return;
+                dateCorrectionSent=true;
+                const r=await fetchAPI('updateTransaction',{id,scope:'manufacturing',updates:{manufacturingRevision:s.rev,dates:{...dates,'備考':note}}});
+                if(r.status!=='success')throw Error(r.message||'保存できませんでした。');
+                mfSync_(r);showToast('日付を訂正しました');return;
+            }
             if(!from||to===from){
                 if(note===String(row['備考']||'')){message.textContent='変更がありません。';return;}
                 message.textContent='保存中...';submitted=true;
@@ -7058,15 +7084,15 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if(r.status!=='success')throw Error(r.message||'保存できませんでした。');mfSync_(r);showToast('変更を保存しました');return;
             }
             if(!Number.isSafeInteger(quantity)||quantity<1||quantity>s.counts[from]){message.textContent='数量は1～'+s.counts[from]+'個で指定してください。';return;}
-            if(to==='キャンセル'){await mfOpen_(id,'move',{from,to,quantity,note,rev:s.rev});return;}
-            const request={id,rev:s.rev,requestId:mfRequestId_(),kind:'move',from,to,quantity,reason:'',note};
+            if(to==='キャンセル'){await mfOpen_(id,'move',{from,to,quantity,note,rev:s.rev,...(dateChanges.length?{dates}:{})});return;}
+            const request={id,rev:s.rev,requestId:mfRequestId_(),kind:'move',from,to,quantity,reason:'',note,...(dateChanges.length?{dates}:{})};
             if(to==='完了'){
                 message.textContent='入庫内容を確認中...';
                 const r=await fetchAPI('previewManufacturing',{change:request});
                 if(r.status!=='success')throw Error(r.message||'確認できませんでした。');
                 mfShowReceipt_(request,r.data,row,save);message.textContent='';return;
             }
-            const confirmed=confirmTransaction_('T_製造','update',{item:row['品名'],quantity,status:to,date:formatISODate(new Date()),mfStageOnly:true},from,id);
+            const confirmed=confirmTransaction_('T_製造','update',{item:row['品名'],quantity,status:to,date:formatISODate(new Date()),mfStageOnly:true,mfDateChanges:dateChanges},from,id);
             if(!(typeof confirmed==='boolean'?confirmed:await confirmed))return;
             message.textContent='保存中...';submitted=true;
             const r=await fetchAPI('changeManufacturing',{change:request});
@@ -7075,7 +7101,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             if(r.status!=='success'){mfCardReview_(card,r.message||'処理結果を確認してください。');return;}
             showToast('変更を保存しました');
         }catch(error){
-            if(submitted)mfCardReview_(card,mfErrorText_(error.message));
+            if(dateCorrectionSent){const text=mfErrorText_(error.message);message.textContent=text+(text.includes('同期')?'':' 同期して日付を確認してください。');}
+            else if(submitted)mfCardReview_(card,mfErrorText_(error.message));
             else message.textContent=mfErrorText_(error.message);
         }finally{mfUi_.inlineBusy=false;setButtonBusy_(save,false);save.disabled=!card.querySelector('.mf-recover').hidden;}
     }
@@ -7250,6 +7277,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const c=mfUi_.context, quantity=Number(document.getElementById('mf-quantity').value), reason=document.getElementById('mf-reason').value.trim();
             const request={id:c.id,rev:c.state.rev,requestId:mfRequestId_(),kind:mfUi_.mode,quantity,reason};
             if(mfUi_.preset?.note!==undefined)request.note=mfUi_.preset.note;
+            if(mfUi_.preset?.dates)request.dates=mfUi_.preset.dates;
             if(mfUi_.mode==='add') request.item=document.getElementById('mf-item').value.trim();
             else if(mfUi_.mode==='return-extra'){
                 request.outputId=document.getElementById('mf-extra-output').value;
@@ -7273,7 +7301,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         return p.label + '\n' + Object.entries(p.counts).filter(([,n])=>n>0).map(([k,n])=>k+' '+n+'個').join(' ／ ') +
             (p.receipts?.length?'\n'+p.receipts.map(r=>'入庫：'+r.quantity+'個 ／ 単価：'+historyMoney_(r.unit)).join('\n'):p.label==='部材追加'?'\n追加後の予定単価：'+historyMoney_(p.unit):p.kind==='return-extra'?'\n未完成'+p.remaining+'個の予定単価：'+historyMoney_(p.previousUnit)+' → '+historyMoney_(p.unit)+'\n完成済みの入庫単価は変更しません。':'') + (p.returns?.length ? '\n返却：'+p.returns.map(r=>r.item+' '+r.quantity+'個（'+historyMoney_(r.amount)+'）').join('、'):'')+
             (p.adjustment ? '\n帳簿の雑費へ'+historyMoney_(p.adjustment)+'を記録します。'+(p.adjustment<0?'費用の減額です。':'製造ロス・端数等の調整です。'):'')+
-            (p.balance<0?'\n完成済み単価を維持し、負の残額は原価調整として扱います。':'')+(p.reason?'\n理由：'+p.reason:'');
+            (p.balance<0?'\n完成済み単価を維持し、負の残額は原価調整として扱います。':'')+(p.reason?'\n理由：'+p.reason:'')+
+            (p.dates?.length?'\n'+p.dates.map(change=>change.field+'：'+(mfStartDay_(change.before)||'未設定')+' → '+(mfStartDay_(change.after)||'未設定')).join('\n'):'');
     }
 
     async function mfSubmit_() {

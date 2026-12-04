@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.03.3'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.04.1'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----

@@ -4147,11 +4147,15 @@ th.sticky-col {
 }
 
 .toast.success {
-    color: var(--dark-green);
+    background: var(--dark-green);
+    border-color: var(--dark-green);
+    color: #fff;
+    font-weight: 600;
+    box-shadow: 0 4px 16px rgba(17, 94, 46, 0.18);
 }
 
 .toast.success ion-icon {
-    color: var(--accent-green);
+    color: #fff;
 }
 
 .toast.error {

@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.04.1'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.05.2'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -83,6 +83,17 @@ document.addEventListener('DOMContentLoaded', async () => {
             fields: [
                 { name: '表示順', type: 'number', visible: true, editable: true, required: true },
                 { name: '発送方法', type: 'text', visible: true, editable: false, required: true },
+                { name: '送料', type: 'number', visible: true, editable: true, required: true },
+                { name: '使用FLG', type: 'switch', visible: true, editable: true, required: true }
+            ]
+        },
+        'M_発送送料': {
+            key: '送料設定ID',
+            fields: [
+                { name: '送料設定ID', type: 'text', visible: true, editable: false, auto: true, required: false },
+                { name: '表示順', type: 'number', visible: true, editable: true, required: true },
+                { name: '売先', type: 'select', visible: true, editable: true, refMaster: 'M_売先', refKey: '売先', required: true },
+                { name: '発送方法', type: 'select', visible: true, editable: true, refMaster: 'M_発送', refKey: '発送方法', required: true },
                 { name: '送料', type: 'number', visible: true, editable: true, required: true },
                 { name: '使用FLG', type: 'switch', visible: true, editable: true, required: true }
             ]
@@ -2189,20 +2200,52 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
         }
 
-        // 販売：発送方法の選択時に送料を自動セット
-        const saleShipping = document.getElementById('sale-shipping');
-        if (saleShipping && !saleShipping.dataset.acBound) {
-            saleShipping.dataset.acBound = "true";
-            saleShipping.addEventListener('change', (e) => {
-                const val = e.target.value;
-                if (!currentMasters || !currentMasters['M_発送'] || !val) return;
-                const shippingMaster = currentMasters['M_発送'];
-                const match = shippingMaster.find(r => r['発送方法'] === val);
-                if (match && match['送料'] !== undefined) {
-                    const costInput = document.getElementById('sale-shipping-cost');
-                    if (costInput) costInput.value = match['送料'];
-                }
+        setupSaleShippingFee_();
+    }
+
+    function shippingFeeCandidate_(masters, buyer, shipping) {
+        const text = value => String(value ?? '').trim();
+        const valid = value => value !== '' && value !== null && value !== undefined &&
+            /^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(String(value)) && Number.isSafeInteger(Math.round(Number(value) * 100));
+        if (!text(shipping)) return { fee: null };
+        const matches = (masters['M_発送送料'] || []).filter(row => row['使用FLG'] == 1 &&
+            text(row['売先']) === text(buyer) && text(row['発送方法']) === text(shipping) && text(buyer));
+        if (matches.length > 1) return { fee: null, error: '同じ売先・発送方法の送料設定が重複しています。マスタを確認してください。' };
+        const standards = (masters['M_発送'] || []).filter(row => row['使用FLG'] == 1 && text(row['発送方法']) === text(shipping));
+        const rows = matches.length ? matches : standards;
+        if (rows.length > 1) return { fee: null, error: '発送方法の標準送料設定が重複しています。マスタを確認してください。' };
+        if (!rows.length) return { fee: null };
+        return valid(rows[0]['送料']) ? { fee: Number(rows[0]['送料']) } : { fee: null, error: '送料設定が不正です。マスタを確認するか、実際の送料を入力してください。' };
+    }
+
+    function setupSaleShippingFee_() {
+        const el = id => document.getElementById(id);
+        const update = () => {
+            const fee = el('sale-shipping-cost');
+            if (!fee) return;
+            const buyer = el('sale-buyer')?.value || '', shipping = el('sale-shipping')?.value || '';
+            const signature = JSON.stringify([buyer, shipping]);
+            if (fee.dataset.feeSelection === signature && (fee.value !== '' || !fee.dataset.feeAuto)) return;
+            fee.dataset.feeSelection = signature;
+            const result = shippingFeeCandidate_(currentMasters || {}, buyer, shipping);
+            if (result.error) showToast(result.error, 'warning');
+            const candidate = result.fee === null ? '' : String(result.fee);
+            const manual = fee.value !== '' && (fee.dataset.feeManual === 'true' || fee.value !== fee.dataset.feeAuto);
+            if (manual && fee.value === candidate) { fee.dataset.feeManual = 'true'; return; }
+            if (manual && fee.value !== candidate && !confirm('送料が手入力されています。選択した売先・発送方法の送料候補' + (candidate === '' ? '（未設定）' : '（' + candidate + '円）') + 'へ置き換えますか？\nキャンセルすると入力した送料を維持します。')) return;
+            fee.value = candidate; fee.dataset.feeAuto = candidate; fee.dataset.feeManual = 'false';
+        };
+        for (const id of ['sale-buyer', 'sale-shipping']) {
+            const field = el(id);
+            if (!field || field.dataset.feeBound) continue;
+            field.dataset.feeBound = 'true'; field.addEventListener('change', update);
+            if (id === 'sale-buyer') field.addEventListener('input', () => {
+                if (!field.value || (currentMasters['M_売先'] || []).some(row => row['売先'] === field.value)) update();
             });
+        }
+        const fee = el('sale-shipping-cost');
+        if (fee && !fee.dataset.feeBound) {
+            fee.dataset.feeBound = 'true'; fee.addEventListener('input', () => { fee.dataset.feeManual = 'true'; });
         }
     }
 
@@ -5349,6 +5392,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             'M_売先': { title: '販売先(顧客)', icon: 'people-outline', type: 'master' },
             'M_BOM': { title: '製造レシピ(BOM)', icon: 'construct-outline', type: 'master' },
             'M_発送': { title: '配送・送料', icon: 'bus-outline', type: 'master' },
+            'M_発送送料': { title: '売先別送料', icon: 'bus-outline', type: 'master' },
             'M_経費品名': { title: '経費科目名', icon: 'receipt-outline', type: 'master' },
             'M_支払': { title: '支払方法', icon: 'wallet-outline', type: 'master' },
             'M_ステータス': { title: 'ステータス定義', icon: 'flag-outline', type: 'system' },
@@ -5391,11 +5435,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         // 読み込み開始時にヘッダーとボディをクリア
         head.innerHTML = '';
         body.innerHTML = `<tr><td colspan="5" style="text-align:center; padding: 20px;">読み込み中...</td></tr>`;
+        const masterAddButton = document.getElementById('master-add-btn');
+        masterAddButton.disabled = true; masterAddButton.onclick = null;
 
         try {
             // 全データを取得するためにAPIを叩く（無効データも含める）
             const res = await fetchAPI('getMasters', { includeInactive: true });
             const rawData = res.data[masterKey] || [];
+            if (masterKey === 'M_発送送料') {
+                for (const key of ['M_発送送料', 'M_売先', 'M_発送']) {
+                    currentMasters[key] = convertRawToObjects(res.data[key] || []).filter(row => row['使用FLG'] == 1);
+                }
+                saveMastersToCache(currentMasters);
+            }
             if (rawData.length < 1) {
                 body.innerHTML = `<tr><td colspan="5" style="text-align:center; padding: 20px;">データがありません</td></tr>`;
                 return;
@@ -5411,7 +5463,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // ヘッダー生成
             const schema = MASTER_SCHEMAS[masterKey];
-            const rawKeys = Object.keys(data[0]).filter(k => k !== '最終更新日' && k.trim() !== "");
+            const rawKeys = (data.length ? Object.keys(data[0]) : headers).filter(k => k !== '最終更新日' && k.trim() !== "");
             let keys = [];
 
             if (schema) {
@@ -5454,7 +5506,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             };
 
             const addBtn = document.getElementById('master-add-btn');
-            addBtn.onclick = () => showMasterEntryModal(masterKey, keys, null);
+            addBtn.disabled = false;
+            addBtn.onclick = () => showMasterEntryModal(masterKey, keys, null,
+                masterKey === 'M_発送送料' ? { '表示順': nextShippingFeeOrder_(data) } : {});
 
         } catch (e) {
             body.innerHTML = `<tr><td colspan="5" style="color:red; text-align:center; padding: 20px;">取得エラー: ${escapeHtml(e.message)}</td></tr>`;
@@ -5473,7 +5527,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (!isActive) tr.classList.add('master-row-inactive');
 
             let html = keys.map(k => {
-                let val = row[k] !== undefined ? row[k] : '';
+                let val = escapeHtml(row[k] !== undefined ? row[k] : '');
                 // スイッチ項目の場合は表示を工夫
                 const f = schema ? schema.fields.find(field => field.name.trim() === k.trim()) : null;
                 if (f && f.type === 'switch') {
@@ -5566,7 +5620,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!isStocktakeMode) applyStockFilters();
     }
 
-    function showMasterEntryModal(masterKey, keys, rowData) {
+    function nextShippingFeeOrder_(rows) {
+        const maximum = rows.reduce((max, row) => {
+            const value = Number(row['表示順']);
+            return Number.isFinite(value) ? Math.max(max, value) : max;
+        }, 0);
+        return (Math.floor(maximum / 10) + 1) * 10;
+    }
+
+    function showMasterEntryModal(masterKey, keys, rowData, defaults = {}) {
         const modal = document.getElementById('master-edit-modal');
         const fields = document.getElementById('master-edit-fields');
         const form = document.getElementById('master-edit-form');
@@ -5591,9 +5653,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             group.className = 'input-group';
 
             const fieldConfig = schema ? schema.fields.find(f => f.name === key) : null;
-            const value = rowData ? rowData[key] : '';
+            const value = rowData ? rowData[key] : (defaults[key] ?? (masterKey === 'M_発送送料' && key === '使用FLG' ? 1 : ''));
             const isId = fieldConfig ? (schema.key === key) : (keys.indexOf(key) === 0);
-            const isEditable = fieldConfig ? (rowData ? fieldConfig.editable : true) : true;
+            const isEditable = fieldConfig ? (fieldConfig.auto ? false : (rowData ? fieldConfig.editable : true)) : true;
 
             let inputHtml = '';
             const type = fieldConfig ? fieldConfig.type : (typeof value === 'number' ? 'number' : 'text');
@@ -5625,7 +5687,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 } else if (fieldConfig.refMaster) {
                     const refData = currentMasters[fieldConfig.refMaster] || [];
                     const filteredRef = fieldConfig.filter ? refData.filter(fieldConfig.filter) : refData;
-                    options = filteredRef.map(r => r['品名'] || r[Object.keys(r)[0]]);
+                    options = filteredRef.map(r => fieldConfig.refKey ? r[fieldConfig.refKey] : (r['品名'] || r[Object.keys(r)[0]]));
+                    if (fieldConfig.refKey && value && !options.includes(value)) options.push(value);
                 }
 
                 inputHtml = `
@@ -5634,7 +5697,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         ${options.map(opt => {
                     const val = typeof opt === 'object' ? opt.v : opt;
                     const lbl = typeof opt === 'object' ? opt.l : opt;
-                    return `<option value="${val}" ${val == value ? 'selected' : ''}>${lbl}</option>`;
+                    return `<option value="${escapeHtml(val)}" ${val == value ? 'selected' : ''}>${escapeHtml(lbl)}</option>`;
                 }).join('')}
                     </select>
                 `;
@@ -5656,7 +5719,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 inputHtml = `
                     <input type="${type}" 
                            name="${key}" 
-                           value="${value !== undefined ? value : ''}"
+                           value="${escapeHtml(value !== undefined ? value : '')}"
+                           ${fieldConfig?.auto && !rowData ? 'placeholder="保存時に自動採番"' : ''}
+                           ${masterKey === 'M_発送送料' && key === '送料' ? 'min="0" step="0.01"' : ''}
                            ${!isEditable ? 'readonly class="readonly-field"' : ''}
                            ${key === '使用FLG' ? 'placeholder="1:有効, 0:無効"' : ''}>
                 `;
@@ -5676,6 +5741,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             // スキーマの定義に従って値を収集
             targetKeys.forEach(key => {
                 const fieldConfig = schema ? schema.fields.find(f => f.name === key) : null;
+                if (fieldConfig?.auto && !rowData) return;
                 const type = fieldConfig ? fieldConfig.type : 'text';
                 let value = '';
 
@@ -6855,6 +6921,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const names = [...new Set(['', old, ...state.options.map(option => option.shipping)])];
             el('method').replaceChildren(...names.map(name => new Option(name || '未指定（発送資材なし）', name)));
             el('method').value = old; el('fee').value = state.record['送料'] ?? 0;
+            el('fee').dataset.feeAuto = el('fee').value; el('fee').dataset.feeManual = 'false';
             el('current').textContent = '販売ID：' + state.id + ' ／ 現在：' + (old || '未指定') + ' ／ 送料：' + historyMoney_(state.record['送料']);
             el('message').textContent = '';
         } catch (error) {
@@ -6962,10 +7029,16 @@ document.addEventListener('DOMContentLoaded', async () => {
             const state = shippingChangeState;
             if (!state.record || state.pending || state.busy) return;
             const option = state.options.find(option => option.shipping === el('method').value);
-            el('fee').value = el('method').value === (state.record['発送方法'] || '') ? (state.record['送料'] ?? 0) : (option?.fee ?? 0);
+            const field = el('fee');
+            const candidate = String(el('method').value === (state.record['発送方法'] || '') ? (state.record['送料'] ?? '') : (option?.fee ?? ''));
+            const manual = field.value !== '' && (field.dataset.feeManual === 'true' || field.value !== field.dataset.feeAuto);
+            if (manual && field.value === candidate) { field.dataset.feeManual = 'true'; invalidate(); return; }
+            if (!manual || field.value === candidate || confirm('送料が手入力されています。選択した発送方法の送料候補' + (candidate === '' ? '（未設定）' : '（' + candidate + '円）') + 'へ置き換えますか？\nキャンセルすると入力した送料を維持します。')) {
+                field.value = candidate; field.dataset.feeAuto = candidate; field.dataset.feeManual = 'false';
+            }
             invalidate();
         });
-        el('fee').addEventListener('input', invalidate);
+        el('fee').addEventListener('input', () => { el('fee').dataset.feeManual = 'true'; invalidate(); });
         el('preview').addEventListener('click', previewShippingChange_);
         el('save').addEventListener('click', saveShippingChange_);
         el('close').addEventListener('click', closeShippingChange_);

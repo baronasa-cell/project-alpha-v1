@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.05.5'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.06.4'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -2961,7 +2961,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 card.innerHTML = `
                     <div class="card-header">
                         <div class="product-thumb-container">
-                            ${imageUrl ? `<img src="${escapeHtml(imageUrl)}" loading="lazy">` : `<ion-icon name="image-outline"></ion-icon>`}
+                            ${imageUrl ? `<img src="${escapeHtml(productThumbnailUrl_(imageUrl))}" data-full-image-url="${escapeHtml(imageUrl)}" loading="lazy">` : `<ion-icon name="image-outline"></ion-icon>`}
                         </div>
                         <div class="card-main-info">
                             <div class="card-product-name">${escapeHtml(itemName)}</div>
@@ -3056,7 +3056,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 card.innerHTML = `
                     <div class="card-header">
                         <div class="product-thumb-container">
-                            ${imageUrl ? `<img src="${escapeHtml(imageUrl)}" loading="lazy">` : `<ion-icon name="image-outline"></ion-icon>`}
+                            ${imageUrl ? `<img src="${escapeHtml(productThumbnailUrl_(imageUrl))}" data-full-image-url="${escapeHtml(imageUrl)}" loading="lazy">` : `<ion-icon name="image-outline"></ion-icon>`}
                         </div>
                         <div class="card-main-info">
                             <div class="card-product-name clickable" data-name="${escapeHtml(itemName)}" data-category="${escapeHtml(category)}" onclick="navigateToTransactionForm(this.dataset.name, this.dataset.category)">${escapeHtml(itemName)}</div>
@@ -3758,7 +3758,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         const itemInMaster = (currentMasters['M_商品'] || []).find(m => m['品名'] === itemName);
         const imageUrl = safeHttpsUrl(itemInMaster?.['画像URL']);
-        const thumbHtml = imageUrl ? `<div class="product-thumb-container" style="width:30px; height:30px; margin-right:8px; border-radius:4px;"><img src="${escapeHtml(imageUrl)}" loading="lazy"></div>` : '';
+        const thumbHtml = imageUrl ? `<div class="product-thumb-container" style="width:30px; height:30px; margin-right:8px; border-radius:4px;"><img src="${escapeHtml(productThumbnailUrl_(imageUrl))}" data-full-image-url="${escapeHtml(imageUrl)}" loading="lazy"></div>` : '';
 
         if (tab === 'purchase') {
             const isPlanned = (item['ステータス'] === '購入予定');
@@ -4928,7 +4928,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         if (imageUrl) {
             const image = document.createElement('img');
-            image.src = imageUrl;
+            image.src = productThumbnailUrl_(imageUrl);
+            image.dataset.fullImageUrl = imageUrl;
             image.addEventListener('click', () => window.showImageModal(imageUrl));
             previewElm.replaceChildren(image);
             previewElm.classList.add('visible');
@@ -5046,9 +5047,32 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
+    // 画像本体・マスタURLは変えず、既知のDriveサムネイルだけ一覧用の幅にする。
+    function productThumbnailUrl_(value) {
+        const original = safeHttpsUrl(value);
+        if (!original) return '';
+        const url = new URL(original);
+        const size = url.searchParams.get('sz');
+        if (url.hostname !== 'drive.google.com' || url.port || url.pathname !== '/thumbnail' ||
+            !/^[-\w]{10,}$/.test(url.searchParams.get('id') || '') || (size && !/^w\d+$/.test(size))) return original;
+        url.searchParams.set('sz', 'w240');
+        return url.href;
+    }
+
+    // サムネイル取得に失敗した場合だけ元URLへ戻す。元画像の失敗では再試行しない。
+    document.addEventListener('error', event => {
+        const image = event.target;
+        if (!(image instanceof HTMLImageElement)) return;
+        const original = safeHttpsUrl(image.dataset.fullImageUrl);
+        if (original && image.src !== original && image.dataset.imageFallback !== 'true') {
+            image.dataset.imageFallback = 'true';
+            image.src = original;
+        }
+    }, true);
+
     document.addEventListener('click', event => {
         const thumbnail = event.target.closest?.('.product-thumb-container img');
-        if (thumbnail) window.showImageModal(thumbnail.src);
+        if (thumbnail) window.showImageModal(thumbnail.dataset.fullImageUrl || thumbnail.src);
     });
 
     window.showImageModal = function (url) {
@@ -7096,7 +7120,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const mixedPrice=groups.length&&completedUnit!==null&&Math.round(completedUnit*100)!==Math.round(Number(row['単価'])*100);
         const itemInMaster=(currentMasters['M_商品']||[]).find(item=>item['品名']===row['品名']);
         const imageUrl=safeHttpsUrl(itemInMaster?.['画像URL']);
-        const thumbHtml=imageUrl?'<div class="product-thumb-container" style="width:30px; height:30px; margin-right:8px; border-radius:4px;"><img src="'+escapeHtml(imageUrl)+'" loading="lazy" alt=""></div>':'';
+        const thumbHtml=imageUrl?'<div class="product-thumb-container" style="width:30px; height:30px; margin-right:8px; border-radius:4px;"><img src="'+escapeHtml(productThumbnailUrl_(imageUrl))+'" data-full-image-url="'+escapeHtml(imageUrl)+'" loading="lazy" alt=""></div>':'';
         const dateFields=[['開始','製造開始日'],['着手','製造着手日'],['テスト','テスト開始日'],['梱包','梱包開始日'],['完了','製造完了日']];
         card.innerHTML = '<div class="history-card-header"><div class="header-left"><span class="history-id">'+escapeHtml(id)+'</span></div><div class="header-right">'+
             (!s.invalid&&!pending ? (groups.length?'<button type="button" class="add-material-btn mf-add" title="部材を追加消費する"><ion-icon name="add-circle-outline"></ion-icon><span>部材追加</span></button>':'')+

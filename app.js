@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.06.5'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.06.6'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -47,7 +47,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         'M_商品': {
             key: '品名',
             fields: [
-                { name: '商品ID', type: 'text', visible: true, editable: false, required: true },
+                { name: '商品ID', type: 'text', visible: true, editable: false, required: true, auto: true },
                 { name: '表示順', type: 'number', visible: true, editable: true, required: true },
                 { name: '品名', type: 'text', visible: true, editable: false, required: true },
                 { name: 'カテゴリ', type: 'select', visible: true, editable: true, options: ['パーツ', 'パーツ2', '単体商品', '商品', '経費'], required: true },
@@ -5453,7 +5453,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
 
-    async function openMasterEditor(masterKey, masterTitle, refreshLocations = false) {
+    async function openMasterEditor(masterKey, masterTitle, refreshLocations = false, refreshStock = false) {
         const selectView = document.getElementById('master-select-view');
         const editorView = document.getElementById('master-editor-view');
         const backBtn = document.getElementById('settings-back-btn');
@@ -5494,7 +5494,17 @@ document.addEventListener('DOMContentLoaded', async () => {
                 headers.forEach((h, i) => obj[h] = row[i]);
                 return obj;
             });
-            if (masterKey === 'M_商品' && refreshLocations) syncProductLocations_(data);
+            if (masterKey === 'M_BOM') {
+                currentMasters['M_BOM'] = data;
+                currentMasters['M_商品'] = convertRawToObjects(res.data['M_商品'] || []).filter(row => row['使用FLG'] == 1);
+                saveMastersToCache(currentMasters);
+            }
+            if (masterKey === 'M_商品' && refreshLocations) {
+                if (refreshStock && Array.isArray(res.data['T_在庫集計'])) {
+                    currentMasters['T_在庫集計'] = convertRawToObjects(res.data['T_在庫集計']);
+                }
+                syncProductLocations_(data);
+            }
 
             // ヘッダー生成
             const schema = MASTER_SCHEMAS[masterKey];
@@ -5543,7 +5553,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const addBtn = document.getElementById('master-add-btn');
             addBtn.disabled = false;
             addBtn.onclick = () => showMasterEntryModal(masterKey, keys, null,
-                masterKey === 'M_発送送料' ? { '表示順': nextShippingFeeOrder_(data) } : {});
+                ['M_発送送料', 'M_商品'].includes(masterKey) ? { '表示順': nextShippingFeeOrder_(data) } : {});
 
         } catch (e) {
             body.innerHTML = `<tr><td colspan="5" style="color:red; text-align:center; padding: 20px;">取得エラー: ${escapeHtml(e.message)}</td></tr>`;
@@ -5664,6 +5674,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     function showMasterEntryModal(masterKey, keys, rowData, defaults = {}) {
+        if (masterKey === 'M_BOM' && !rowData) return showBomEntryModal_();
+        document.getElementById('master-edit-submit').textContent = '保存する';
+        document.getElementById('master-edit-submit').disabled = false;
         const modal = document.getElementById('master-edit-modal');
         const fields = document.getElementById('master-edit-fields');
         const form = document.getElementById('master-edit-form');
@@ -5688,7 +5701,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             group.className = 'input-group';
 
             const fieldConfig = schema ? schema.fields.find(f => f.name === key) : null;
-            const value = rowData ? rowData[key] : (defaults[key] ?? (masterKey === 'M_発送送料' && key === '使用FLG' ? 1 : ''));
+            const value = rowData ? rowData[key] : (defaults[key] ?? (['M_発送送料', 'M_商品'].includes(masterKey) && key === '使用FLG' ? 1 : ''));
             const isId = fieldConfig ? (schema.key === key) : (keys.indexOf(key) === 0);
             const isEditable = fieldConfig ? (fieldConfig.auto ? false : (rowData ? fieldConfig.editable : true)) : true;
 
@@ -5764,6 +5777,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             const labelSuffix = fieldConfig && fieldConfig.required === false ? ' <span style="font-size:10px; color:#999;">(任意)</span>' : '';
             group.innerHTML = `<label>${key}${labelSuffix}</label>${inputHtml}`;
+            if (masterKey === 'M_商品' && key === '表示順') {
+                const help = document.createElement('small');
+                help.textContent = '数字が小さい順に表示します。同じ数字も使用できます。';
+                group.appendChild(help);
+            }
             fields.appendChild(group);
         });
 
@@ -5797,6 +5815,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
 
                 // 型の変換
+                if (masterKey === 'M_商品' && key === '販売単価' && value === '') {
+                    updates[key] = ''; return;
+                }
                 if (type === 'number' || key === '表示順' || key === '使用FLG' || key === '手数料率') {
                     const num = parseFloat(value);
                     if (isNaN(num)) {
@@ -5839,7 +5860,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (res.status === 'success') {
                     showToast('保存しました');
                     modal.classList.remove('active');
-                    await openMasterEditor(masterKey, document.getElementById('settings-title').textContent, masterKey === 'M_商品');
+                    await openMasterEditor(masterKey, document.getElementById('settings-title').textContent, masterKey === 'M_商品', isNew && masterKey === 'M_商品');
                 } else throw new Error(res.message);
             } catch (err) {
                 showToast('保存失敗: ' + err.message, 'error');
@@ -5847,6 +5868,82 @@ document.addEventListener('DOMContentLoaded', async () => {
                 btn.disabled = false;
                 btn.textContent = originalText;
                 setLoading(false);
+            }
+        };
+    }
+
+    // 新規BOM専用。既存の1部材編集は従来の共通フォームを維持する。
+    function showBomEntryModal_() {
+        const modal = document.getElementById('master-edit-modal'), fields = document.getElementById('master-edit-fields');
+        const form = document.getElementById('master-edit-form'), submit = document.getElementById('master-edit-submit');
+        const schema = MASTER_SCHEMAS['M_BOM'], products = currentMasters['M_商品'] || [];
+        const configured = new Set((currentMasters['M_BOM'] || []).map(row => row['品名']));
+        const names = key => [...new Set(products.filter(row => row['使用FLG'] == 1 && schema.fields.find(field => field.name === key).filter(row))
+            .sort((a,b) => (Number(a['表示順']) || 0) - (Number(b['表示順']) || 0)).map(row => row['品名']))];
+        const parents = names('品名').filter(name => !configured.has(name)), parts = names('部品');
+        let serial = 0, busy = false;
+        fields.replaceChildren(); form.onsubmit = null; modal.classList.add('active');
+        document.getElementById('master-edit-title').textContent = 'BOMをまとめて新規登録';
+        submit.textContent = 'まとめて保存'; submit.disabled = !parents.length || !parts.length;
+        const picker = (labelText, id, options) => {
+            const group = document.createElement('div'); group.className = 'input-group'; group.style.minWidth = '0';
+            const label = document.createElement('label'); label.htmlFor = id; label.textContent = labelText;
+            const wrapper = document.createElement('div'); wrapper.className = 'input-with-icon'; wrapper.style.minWidth = '0';
+            const select = document.createElement('select'); select.id = id; select.style.minWidth = '0'; select.style.width = '100%';
+            select.replaceChildren(new Option('選択してください', ''), ...options.map(name => new Option(name, name)));
+            const search = document.createElement('button'); search.type = 'button'; search.className = 'icon-input-btn'; search.title = labelText + 'を検索';
+            search.setAttribute('aria-label', search.title); search.innerHTML = '<ion-icon name="search-outline"></ion-icon>';
+            search.onclick = () => window.openQuickSearch(id);
+            wrapper.append(select, search); group.append(label, wrapper);
+            return { group, select };
+        };
+        const parent = picker('製造対象の品名', 'master-bom-product', parents); fields.append(parent.group);
+        const notice = document.createElement('p'); notice.textContent = !parents.length ? '新規登録できる商品がありません。BOM登録済みの商品は既存の構成を確認してください。'
+            : !parts.length ? '選択できる有効な部材がありません。商品マスタを確認してください。' : '製造1個あたりの部材と必要数量を登録します。既存のBOMは変更しません。';
+        fields.append(notice);
+        const list = document.createElement('div'); list.id = 'master-bom-components'; list.style.minWidth = '0'; fields.append(list);
+        const add = document.createElement('button'); add.type = 'button'; add.id = 'master-bom-add-row'; add.className = 'primary-btn outline-btn'; add.textContent = '部材を追加'; add.style.padding = '10px 12px';
+        add.disabled = submit.disabled;
+        const append = () => {
+            const number = ++serial, row = document.createElement('fieldset'); row.className = 'input-group'; row.dataset.bomRow = String(number);
+            row.style.minWidth = '0'; row.style.border = '1px solid var(--glass-border)'; row.style.borderRadius = '12px'; row.style.padding = '12px';
+            const legend = document.createElement('legend'); legend.textContent = '部材 ' + number;
+            const component = picker('部材名', 'master-bom-item-' + number, parts); component.select.dataset.bomItem = '';
+            const controls = document.createElement('div'); controls.style.display = 'grid'; controls.style.gridTemplateColumns = 'minmax(0,1fr) auto'; controls.style.gap = '12px';
+            const quantityGroup = document.createElement('div'); quantityGroup.className = 'input-group'; quantityGroup.style.minWidth = '0';
+            const quantityLabel = document.createElement('label'); quantityLabel.textContent = '必要数量'; quantityLabel.htmlFor = 'master-bom-quantity-' + number;
+            const quantity = document.createElement('input'); quantity.id = quantityLabel.htmlFor; quantity.type = 'number'; quantity.min = '1'; quantity.step = '1'; quantity.value = '1'; quantity.dataset.bomQuantity = ''; quantity.style.minWidth = '0';
+            quantityGroup.append(quantityLabel, quantity);
+            const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'primary-btn outline-btn'; remove.style.padding = '8px 12px'; remove.style.fontSize = '14px'; remove.style.alignSelf = 'center'; remove.textContent = '行を削除'; remove.setAttribute('aria-label', '部材' + number + 'の入力行を削除');
+            remove.onclick = () => { if (!busy) row.remove(); };
+            controls.append(quantityGroup, remove);
+            const descriptionGroup = document.createElement('details'), descriptionLabel = document.createElement('summary'); descriptionLabel.textContent = '説明（任意）';
+            const description = document.createElement('textarea'); description.id = 'master-bom-description-' + number; description.rows = 2; description.dataset.bomDescription = ''; description.setAttribute('aria-label', '部材' + number + 'の説明');
+            descriptionGroup.append(descriptionLabel, description);
+            row.append(legend, component.group, controls, descriptionGroup); list.append(row);
+        };
+        add.onclick = () => { if (!busy) append(); }; append(); fields.append(add);
+        const error = document.createElement('p'); error.setAttribute('role','alert'); error.style.color = 'var(--danger, #c62828)'; fields.append(error);
+        form.onsubmit = async event => {
+            event.preventDefault(); if (busy) return; error.textContent = '';
+            const components = [...list.querySelectorAll('[data-bom-row]')].map(row => ({ item:row.querySelector('[data-bom-item]').value,
+                quantity:Number(row.querySelector('[data-bom-quantity]').value), description:row.querySelector('[data-bom-description]').value.trim() }));
+            if (!parents.includes(parent.select.value) || !components.length || components.some(part => !parts.includes(part.item) || !Number.isSafeInteger(part.quantity) || part.quantity <= 0)) {
+                error.textContent = '製造対象の品名、各部材と1以上の整数の必要数量を指定してください。'; return;
+            }
+            if (new Set(components.map(part => part.item)).size !== components.length) { error.textContent = '同じ部材が重複しています。1行にまとめてください。'; return; }
+            busy = true;
+            const disabled = [...modal.querySelectorAll('button,input,select,textarea')].map(element => [element, element.disabled]);
+            disabled.forEach(([element]) => { element.disabled = true; }); setLoading(true,'BOMを保存中...');
+            try {
+                const result = await fetchAPI('addBomMaster', { product:parent.select.value, components });
+                if (result.status !== 'success') throw new Error(result.message || 'BOMを保存できませんでした。');
+                showToast('BOMを登録しました'); modal.classList.remove('active');
+                await openMasterEditor('M_BOM', document.getElementById('settings-title').textContent);
+            } catch (failure) {
+                error.textContent = failure.message; showToast('保存失敗: ' + failure.message, 'error');
+            } finally {
+                busy = false; disabled.forEach(([element, value]) => { element.disabled = value; }); setLoading(false);
             }
         };
     }

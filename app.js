@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.06.4'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.06.5'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -180,6 +180,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     const historyRenderIds = new Map();
     const historySheets = { purchase: "T_仕入", expense: "T_経費", manufacturing: "T_製造", sales: "T_販売" };
     let historySearchSequence = 0;
+    const historySearchCache_ = new Map();
+    let historySearchView_ = null;
     let transactionDetailSequence = 0;
     let transactionDetailOpener = null;
     let shippingChangeState = { id: '', record: null, options: [], preview: null, pending: null, busy: false, sequence: 0 };
@@ -1132,6 +1134,14 @@ document.addEventListener('DOMContentLoaded', async () => {
      * API通信の共通処理 (GAS本番環境とローカル環境を自動判別)
      */
     async function fetchAPI(action, payload = {}) {
+        // 更新開始時と終了時に破棄し、処理中の古い検索応答も採用しない。
+        const invalidate = action === 'getInitData' || (!/^(get|preview)/.test(action) && !['checkAuth','startSession','searchHistory','searchHistoryPage','exportLedgerReport'].includes(action));
+        if (invalidate) invalidateHistorySearch_();
+        try { return await sendAPIRequest_(action, payload); }
+        finally { if (invalidate) invalidateHistorySearch_(); }
+    }
+
+    async function sendAPIRequest_(action, payload = {}) {
         const bodyData = Object.assign({ action, key: currentAuthKey, sessionToken }, payload);
 
         if (!bodyData.key && !bodyData.sessionToken && action !== 'getInitData') {
@@ -1185,6 +1195,7 @@ document.addEventListener('DOMContentLoaded', async () => {
      * 認証エラー時の処理
      */
     function clearLoginSession() {
+        invalidateHistorySearch_();
         currentAuthKey = '';
         sessionToken = '';
         try {
@@ -7574,6 +7585,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function clearHistorySearch_() {
         historySearchSequence++;
+        historySearchView_ = null;
+        const more = document.getElementById('history-search-more-btn');
+        if (more) { more.hidden = true; more.disabled = false; }
         for (const key of ['keyword', 'from', 'to']) document.getElementById('history-search-' + key).value = '';
         document.getElementById('history-search-target').value = 'all';
         document.getElementById('history-search-results').innerHTML = '<div class="empty-history">条件を指定して検索してください</div>';
@@ -7650,6 +7664,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     function setupAnalysisAndSearchListeners() {
         updateVersionDisplay_();
         document.getElementById('history-search-clear-btn')?.addEventListener('click', clearHistorySearch_);
+        document.getElementById('history-search-more-btn')?.addEventListener('click', () => executeHistorySearch(null, true));
         document.getElementById('transaction-detail-close-btn')?.addEventListener('click', closeTransactionDetail_);
         document.getElementById('transaction-detail-modal')?.addEventListener('click', event => {
             if (event.target.id === 'transaction-detail-modal') closeTransactionDetail_();
@@ -7881,70 +7896,43 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
-    async function executeHistorySearch(exactId = null) {
-        const sequence = ++historySearchSequence;
-        const keyword = document.getElementById('history-search-keyword').value;
-        const fromDate = document.getElementById('history-search-from').value;
-        const toDate = document.getElementById('history-search-to').value;
-        const target = document.getElementById('history-search-target').value;
-        const resultsContainer = document.getElementById('history-search-results');
-        const count = document.getElementById('history-search-count');
-        if (count) count.textContent = '';
-        if (fromDate && toDate && fromDate > toDate) {
-            resultsContainer.textContent = '開始日は終了日以前を指定してください。';
-            return;
+    function invalidateHistorySearch_() {
+        historySearchCache_.clear();
+        historySearchSequence++;
+        const results = document.getElementById('history-search-results');
+        const loading = Boolean(results?.querySelector('[role="status"]'));
+        if (historySearchView_ || loading) {
+            const count = document.getElementById('history-search-count');
+            if (count) count.textContent = 'データが更新されました。再検索してください。';
+            if (loading) results.textContent = 'データが更新されました。再検索してください。';
         }
+        historySearchView_ = null;
+        const more = document.getElementById('history-search-more-btn');
+        if (more) { more.hidden = true; more.disabled = false; }
+    }
 
-        resultsContainer.innerHTML = `
-            <div class="empty-history" style="padding: 40px; text-align: center; color: var(--text-muted);">
-                <ion-icon name="sync-outline" class="spinning" style="font-size: 24px; margin-bottom: 8px;"></ion-icon>
-                <div>検索中...</div>
-            </div>
-        `;
+    function historySearchCriteria_(exactId = null) {
+        const criteria = { target: document.getElementById('history-search-target').value, keyword: document.getElementById('history-search-keyword').value,
+            dateFrom: document.getElementById('history-search-from').value, dateTo: document.getElementById('history-search-to').value };
+        if (typeof exactId === 'string' && exactId) criteria.exactId = exactId;
+        return criteria;
+    }
 
-        try {
-            const response = await fetchAPI('searchHistory', { target: target, keyword: keyword, dateFrom: fromDate, dateTo: toDate });
-            if (sequence !== historySearchSequence) return;
-            if (response.status === 'success') {
-                const rawData = response.data.rawData;
-                let merged = [];
-                for (let tableName in rawData) {
-                    if (rawData[tableName].length > 1) {
-                        const parsed = convertRawToObjects(rawData[tableName]);
-                        let tType = '';
-                        if (tableName === 'T_仕入') tType = 'purchase';
-                        else if (tableName === 'T_経費') tType = 'expense';
-                        else if (tableName === 'T_製造') tType = 'manufacturing';
-                        else if (tableName === 'T_販売') tType = 'sales';
-                        
-                        parsed.forEach(row => {
-                            row.type = tType;
-                            merged.push(row);
-                        });
-                    }
-                }
+    function storeHistorySearchPage_(key, page) {
+        const now = Date.now();
+        for (const [k,entry] of historySearchCache_) if (now-entry.created >= 60000) historySearchCache_.delete(k);
+        let entry = historySearchCache_.get(key);
+        if (!entry || page.offset === 0 || entry.snapshot !== page.snapshot) entry = { created: now, snapshot: page.snapshot, pages: new Map() };
+        entry.pages.set(page.offset, page);
+        historySearchCache_.delete(key); historySearchCache_.set(key, entry);
+        const size = () => Array.from(historySearchCache_.values()).reduce((n,e) => n+Array.from(e.pages.values()).reduce((m,p) => m+p.items.length,0),0);
+        while (historySearchCache_.size > 5 || size() > 500) historySearchCache_.delete(historySearchCache_.keys().next().value);
+    }
 
-                // ホームからのID指定だけ完全一致にし、通常のキーワード検索は維持する。
-                if (typeof exactId === 'string' && exactId) {
-                    merged = merged.filter(row => String(row['販売ID'] || row['仕入ID'] || row['経費ID'] || row['製造ID']) === exactId);
-                }
-                if (merged.length === 0) {
-                    if (count) count.textContent = '該当 0件';
-                    resultsContainer.innerHTML = `
-                        <div class="empty-history" style="padding: 40px; text-align: center; color: var(--text-muted);">
-                            <p>該当する履歴が見つかりませんでした。</p>
-                        </div>
-                    `;
-                    return;
-                }
-
-                merged.sort((a, b) => historyDateInfo_(b.type, b).searchDay.localeCompare(historyDateInfo_(a.type, a).searchDay));
-
-                if (count) count.textContent = merged.length > 50 ? '該当 ' + merged.length + '件 ／ 日付順に先頭50件を表示。条件を絞って検索してください。' : '該当 ' + merged.length + '件';
-                merged = merged.slice(0, 50);
-                resultsContainer.innerHTML = '';
-                
-                merged.forEach(action => {
+    function renderHistorySearchItems_(items, append) {
+        const resultsContainer = document.getElementById('history-search-results');
+        if (!append) resultsContainer.innerHTML = '';
+                items.forEach(action => {
                     const itemDiv = document.createElement('div');
                     itemDiv.className = 'transaction-item';
                     
@@ -7996,17 +7984,64 @@ document.addEventListener('DOMContentLoaded', async () => {
                     detailLink.addEventListener('click', () => openTransactionDetail_(action.type, id, detailLink));
                     resultsContainer.appendChild(itemDiv);
                 });
-                resultsContainer.scrollTop = 0;
-                
-            } else {
-                resultsContainer.textContent = '検索に失敗しました。条件を確認して再度検索してください。';
-                if (typeof showToast === 'function') showToast('検索に失敗しました: ' + response.message, 'error');
+        if (!append) resultsContainer.scrollTop = 0;
+    }
+
+    async function executeHistorySearch(exactId = null, append = false) {
+        const results = document.getElementById('history-search-results'), count = document.getElementById('history-search-count'), more = document.getElementById('history-search-more-btn');
+        const criteria = historySearchCriteria_(append ? historySearchView_?.criteria.exactId : exactId), key = JSON.stringify(criteria);
+        if (append && (!historySearchView_ || historySearchView_.key !== key || !historySearchView_.nextCursor)) {
+            if (count) count.textContent = '条件を確認して再検索してください。';
+            return;
+        }
+        if (append && more?.disabled) return;
+        const sequence = ++historySearchSequence;
+        if (criteria.dateFrom && criteria.dateTo && criteria.dateFrom > criteria.dateTo) {
+            historySearchView_ = null;
+            if (more) more.hidden = true;
+            if (count) count.textContent = '';
+            results.textContent = '開始日は終了日以前を指定してください。'; return;
+        }
+        const cursor = append ? historySearchView_.nextCursor : null;
+        if (!append) {
+            historySearchView_ = null;
+            if (count) count.textContent = '';
+            if (more) more.hidden = true;
+            results.innerHTML = '<div class="empty-history" role="status"><ion-icon name="sync-outline" class="spinning"></ion-icon><div>検索中...</div></div>';
+        }
+        if (more) { more.disabled = true; more.textContent = '読み込み中...'; }
+        try {
+            const cached = historySearchCache_.get(key);
+            let page = cached && Date.now()-cached.created < 60000 && (!cursor || cached.snapshot === cursor.snapshot) ? cached.pages.get(cursor?.offset || 0) : null;
+            if (!page) {
+                const response = await fetchAPI('searchHistoryPage', { ...criteria, ...(cursor ? { cursor } : {}) });
+                if (sequence !== historySearchSequence) return;
+                if (response.status !== 'success') throw new Error(response.message || '検索に失敗しました。');
+                page = response.data;
+                if (page?.changed) {
+                    historySearchCache_.delete(key); historySearchView_ = null;
+                    if (more) more.hidden = true;
+                    if (count) count.textContent = page.message || '検索結果が更新されています。再検索してください。';
+                    return;
+                }
+                if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.total) || page.total < 0 || page.items.length > 50 || page.offset !== (cursor?.offset || 0)) throw new Error('検索結果の形式を確認できません。');
+                storeHistorySearchPage_(key, page);
             }
-        } catch (e) {
             if (sequence !== historySearchSequence) return;
-            resultsContainer.textContent = '検索エラーが発生しました。再度検索してください。';
-            console.error(e);
-            if (typeof showToast === 'function') showToast('検索エラーが発生しました', 'error');
+            const loaded = (append ? historySearchView_.loaded : 0)+page.items.length;
+            renderHistorySearchItems_(page.items, append);
+            if (page.total === 0) results.innerHTML = '<div class="empty-history">該当する履歴が見つかりませんでした。</div>';
+            historySearchView_ = { key, criteria, loaded, nextCursor: page.nextCursor };
+            if (count) count.textContent = '該当 '+page.total+'件 ／ '+loaded+'件表示';
+            if (more) more.hidden = !page.hasMore;
+        } catch (error) {
+            if (sequence !== historySearchSequence) return;
+            if (append) { if (count) count.textContent = '続きの取得に失敗しました。「さらに50件表示」で再試行できます。'; }
+            else results.textContent = '検索エラーが発生しました。再度検索してください。';
+            if (typeof showToast === 'function') showToast('検索に失敗しました。通信状況を確認して再度お試しください。', 'error');
+            console.error(error);
+        } finally {
+            if (sequence === historySearchSequence && more) { more.disabled = false; more.textContent = 'さらに50件表示'; }
         }
     }
 

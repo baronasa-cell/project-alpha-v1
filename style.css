@@ -3337,6 +3337,19 @@ input:checked + .slider:before {
 }
 
 /* 履歴検索・閲覧専用詳細。既存フォームの寸法は変更しない。 */
+#history-search-modal .history-search-extra { grid-area: extra; min-width: 0; border-top: 1px solid var(--border-color, #ddd); padding-top: 8px; }
+#history-search-modal .history-search-extra summary { cursor: pointer; font-size: 13px; color: var(--dark-green); font-weight: 600; padding: 4px 0; }
+#history-search-modal .history-search-extra-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 8px; }
+#history-search-modal .history-search-extra-fields label { display: block; font-size: 12px; margin: 6px 0; }
+#history-search-modal .history-search-extra-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+#history-search-modal .history-search-extra .form-input { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; font-size: 13px; height: 38px; }
+#history-search-modal .history-search-period-button { border: 1px solid var(--accent-green); color: var(--dark-green); background: var(--card-bg, white); border-radius: 8px; min-height: 38px; padding: 6px 12px; margin-top: 8px; font-size: 13px; cursor: pointer; }
+#history-search-modal #history-search-filter-note { color: var(--dark-green); }
+@media screen and (min-width: 769px) {
+    #history-search-modal .history-search-extra-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    #history-search-modal .search-filters:has(.history-search-extra[open]) { grid-template-areas: "keyword target" "period actions" "extra extra" "help help"; max-height: 52%; overflow-y: auto; }
+    #history-search-modal .history-search-extra:not([open]) { border-top: 0; padding-top: 0; }
+}
 .history-search-actions { display: flex; gap: 8px; align-items: stretch; }
 .history-search-actions button { flex: 1; width: auto; min-height: 42px; font-size: 14px; margin: 0; }
 .history-search-actions .secondary-btn { border: 1px solid var(--border-color, #ddd); border-radius: 10px; background: var(--card-bg, white); color: var(--text-secondary, #555); cursor: pointer; }
@@ -3348,6 +3361,16 @@ input:checked + .slider:before {
 #history-search-modal input[type="date"]::-webkit-date-and-time-value { text-align: left; min-width: 0; }
 /* iPhoneの日付コントロールが2列の割当幅を超えないよう検索欄だけに適用する。 */
 @media screen and (max-width: 768px) {
+    /* 条件が画面高を超えても、本文をスクロールして結果へ到達できる。 */
+    #history-search-modal .modal-header { flex-shrink: 0; }
+    #history-search-modal .modal-content { min-height: 0; }
+    #history-search-modal .search-filters,
+    #history-search-count { flex-shrink: 0; }
+    #history-search-results {
+        flex: 0 0 auto !important;
+        min-height: 100px;
+        overflow-y: visible !important;
+    }
     #history-search-modal .history-search-period-group input[type="date"] {
         -webkit-appearance: none;
         appearance: none;
@@ -3429,7 +3452,7 @@ input:checked + .slider:before {
     #history-search-modal .search-filters {
         display: grid;
         grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-        grid-template-areas: "keyword target" "period actions" "help help";
+        grid-template-areas: "keyword target" "period actions" "extra help";
         gap: 8px 16px;
         flex-shrink: 0;
         margin-bottom: 4px !important;

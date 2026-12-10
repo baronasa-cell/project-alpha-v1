@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.06.6'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.09.4'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -2720,6 +2720,28 @@ document.addEventListener('DOMContentLoaded', async () => {
         return null;
     }
 
+    // valueの代入ではinputイベントが発火しないため、補完処理を起動せず×だけを同期する。
+    function syncEntryClearButtons_(entry) {
+        entry?.querySelectorAll('.input-clear-wrapper').forEach(wrapper => {
+            const input = wrapper.querySelector('input');
+            const button = wrapper.querySelector('.input-clear-btn');
+            if (button) button.classList.toggle('visible', Boolean(input?.value));
+        });
+    }
+
+    function resetEntryItemDisplays_(entry) {
+        if (!entry) return;
+        entry.querySelectorAll('[data-quantity-select="true"]').forEach(input => {
+            delete input.dataset.quantityCustomValue;
+            syncQuantityChoice_(input, true);
+        });
+        entry.querySelectorAll('.input-image-preview').forEach(preview => {
+            preview.innerHTML = '';
+            preview.classList.remove('visible');
+        });
+        syncEntryClearButtons_(entry);
+    }
+
     async function handleSubmission(btn, sheet, data) {
         if (btn.disabled) return;
         let mfStorageKey = '';
@@ -2750,7 +2772,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (mfStorageKey) { try { localStorage.removeItem(mfStorageKey); } catch (_) {} }
 
                 // 入力フォームの初期化
-                const tabContent = btn.closest('.tab-content');
+                // 履歴の絞り込み欄や編集中の履歴まで消さず、新規登録カードだけを対象にする。
+                const tabContent = btn.closest('.card');
                 if (tabContent) {
                     const inputs = tabContent.querySelectorAll('input:not([type="radio"]):not([type="checkbox"]), select, textarea');
                     inputs.forEach(input => {
@@ -2762,21 +2785,13 @@ document.addEventListener('DOMContentLoaded', async () => {
                         const qtyInput = document.getElementById('sale-quantity');
                         if (qtyInput) qtyInput.value = '1';
 
-                        // 品名・数量をリセット後に input イベントを発火させて
-                        // 在庫OKの表示コンテナを初期化する
-                        const itemInput = document.getElementById('sale-item');
-                        if (itemInput) {
-                            itemInput.dispatchEvent(new Event('input', { bubbles: true }));
-                            itemInput.dispatchEvent(new Event('change', { bubbles: true }));
-                        }
+                        updateSaleStockCheck('', '');
                     }
-
-                    // 商品写真プレビューもクリア
-                    const previews = tabContent.querySelectorAll('.input-image-preview');
-                    previews.forEach(p => {
-                        p.innerHTML = '';
-                        p.classList.remove('visible');
-                    });
+                    if (sheet === 'T_製造') updateBOMCheck('', '');
+                    if (sheet === 'T_経費') {
+                        const receipt = tabContent.querySelector('#exp-receipt');
+                        if (receipt) receipt.checked = false;
+                    }
 
                     // 日付等の初期値再セット
                     const defaultDates = tabContent.querySelectorAll('input[type="date"]');
@@ -2786,10 +2801,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
                     const defaultQtys = tabContent.querySelectorAll('input[type="number"]');
                     defaultQtys.forEach(el => { if (el.id.includes('quantity') && el.id !== 'sale-quantity') el.value = ''; });
-                    tabContent.querySelectorAll('[data-quantity-select="true"]').forEach(input => {
-                        delete input.dataset.quantityCustomValue;
-                        syncQuantityChoice_(input, true);
-                    });
+                    resetEntryItemDisplays_(tabContent);
                 }
                 // 履歴と在庫状況を即時更新してUIに反映 (高速化対応)
                 if (response.newRecord && response.sheetName) {
@@ -6045,6 +6057,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                 document.getElementById('history-search-keyword').value = id;
                 document.getElementById('history-search-from').value = '';
                 document.getElementById('history-search-to').value = '';
+                for (const key of ['partner', 'amount-min', 'amount-max', 'year', 'month']) {
+                    const input = document.getElementById('history-search-' + key);
+                    if (input) input.value = '';
+                }
+                updateHistorySearchExtra_();
                 modal.classList.add('active');
                 executeHistorySearch(String(id));
                 return;
@@ -6650,8 +6667,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         document.getElementById(`${prefix}-price`).value = "";
         document.getElementById(`${prefix}-quantity`).value = "";
         document.getElementById(`${prefix}-note`).value = "";
-        const previewEl = document.getElementById(`${prefix}-item-preview`);
-        if (previewEl) previewEl.innerHTML = "";
+        resetEntryItemDisplays_(document.getElementById(`${prefix}-item`).closest('.card'));
 
         renderBasket();
 
@@ -6736,6 +6752,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         window.bulkRegistrationBusy = true;
         const submitButtons = [...document.querySelectorAll('.bulk-submit-btn')];
         const count = window.registrationBasket.length;
+        const includesExpense = window.registrationBasket.some(item => item.type === 'expense');
         submitButtons.forEach(button=>setButtonBusy_(button,true,'登録中…'));
         try {
             const result = await fetchAPI('registerBulk', {
@@ -6772,6 +6789,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (buyVendor) buyVendor.value = "";
                 const expVendor = document.getElementById('exp-vendor');
                 if (expVendor) expVendor.value = "";
+                for (const vendor of [buyVendor, expVendor]) syncEntryClearButtons_(vendor?.closest('.card'));
+                if (includesExpense) {
+                    const receipt = document.getElementById('exp-receipt');
+                    if (receipt) receipt.checked = false;
+                }
 
             } else {
                 showToast("登録エラー: " + result.message, 'error');
@@ -7686,7 +7708,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         const more = document.getElementById('history-search-more-btn');
         if (more) { more.hidden = true; more.disabled = false; }
         for (const key of ['keyword', 'from', 'to']) document.getElementById('history-search-' + key).value = '';
+        for (const key of ['partner', 'amount-min', 'amount-max', 'year', 'month']) {
+            const input = document.getElementById('history-search-' + key);
+            if (input) input.value = '';
+        }
         document.getElementById('history-search-target').value = 'all';
+        const extra = document.getElementById('history-search-extra');
+        if (extra) extra.open = false;
+        if (typeof updateHistorySearchExtra_ === 'function') updateHistorySearchExtra_();
         document.getElementById('history-search-results').innerHTML = '<div class="empty-history">条件を指定して検索してください</div>';
         document.getElementById('history-search-results').scrollTop = 0;
         const count = document.getElementById('history-search-count');
@@ -7760,6 +7789,18 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function setupAnalysisAndSearchListeners() {
         updateVersionDisplay_();
+        document.getElementById('history-search-set-period')?.addEventListener('click', setHistorySearchPeriod_);
+        document.getElementById('history-search-target')?.addEventListener('change', updateHistorySearchExtra_);
+        for (const key of ['partner', 'amount-min', 'amount-max']) {
+            document.getElementById('history-search-' + key)?.addEventListener('input', updateHistorySearchExtra_);
+        }
+        for (const key of ['from', 'to']) {
+            document.getElementById('history-search-' + key)?.addEventListener('input', () => {
+                document.getElementById('history-search-year').value = '';
+                document.getElementById('history-search-month').value = '';
+            });
+        }
+        updateHistorySearchExtra_();
         document.getElementById('history-search-clear-btn')?.addEventListener('click', clearHistorySearch_);
         document.getElementById('history-search-more-btn')?.addEventListener('click', () => executeHistorySearch(null, true));
         document.getElementById('transaction-detail-close-btn')?.addEventListener('click', closeTransactionDetail_);
@@ -8008,9 +8049,49 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (more) { more.hidden = true; more.disabled = false; }
     }
 
+    function setHistorySearchPeriod_() {
+        const year = document.getElementById('history-search-year'), month = document.getElementById('history-search-month');
+        if (year.validity.badInput || !/^\d{4}$/.test(year.value) || Number(year.value) < 1900 || Number(year.value) > 9999) {
+            showToast('年は1900～9999の4桁で入力してください。', 'warning'); return;
+        }
+        const y = year.value, m = month.value;
+        if (m && (!/^\d{1,2}$/.test(m) || Number(m) < 1 || Number(m) > 12)) return;
+        const lastDay = m ? new Date(Date.UTC(Number(y), Number(m), 0)).getUTCDate() : 31;
+        document.getElementById('history-search-from').value = y + '-' + (m ? m.padStart(2, '0') : '01') + '-01';
+        document.getElementById('history-search-to').value = y + '-' + (m ? m.padStart(2, '0') : '12') + '-' + lastDay;
+        showToast('期間欄に設定しました。「検索実行」で検索してください。', 'info');
+    }
+
+    function updateHistorySearchExtra_() {
+        const manufacturing = document.getElementById('history-search-target')?.value === 'manufacturing';
+        const tradeFields = document.getElementById('history-search-trade-fields');
+        if (tradeFields) tradeFields.hidden = manufacturing;
+        let active = false;
+        for (const key of ['partner', 'amount-min', 'amount-max']) {
+            const input = document.getElementById('history-search-' + key);
+            if (!input) continue;
+            if (manufacturing) input.value = '';
+            input.disabled = manufacturing;
+            active = active || Boolean(input.value.trim());
+        }
+        const summary = document.getElementById('history-search-extra-summary');
+        if (summary) summary.textContent = active ? '（条件あり）' : '';
+        const note = document.getElementById('history-search-filter-note');
+        if (note) note.textContent = manufacturing ? ' 製造では取引先・金額の条件は使用しません。' :
+            active && document.getElementById('history-search-target').value === 'all' ? ' 取引先・金額指定中のため、製造は対象外です。' : '';
+    }
+
     function historySearchCriteria_(exactId = null) {
         const criteria = { target: document.getElementById('history-search-target').value, keyword: document.getElementById('history-search-keyword').value,
             dateFrom: document.getElementById('history-search-from').value, dateTo: document.getElementById('history-search-to').value };
+        if (criteria.target !== 'manufacturing') {
+            const partner = document.getElementById('history-search-partner')?.value.trim() || '';
+            const amountMin = document.getElementById('history-search-amount-min')?.value || '';
+            const amountMax = document.getElementById('history-search-amount-max')?.value || '';
+            if (partner) criteria.partner = partner;
+            if (amountMin !== '') criteria.amountMin = amountMin;
+            if (amountMax !== '') criteria.amountMax = amountMax;
+        }
         if (typeof exactId === 'string' && exactId) criteria.exactId = exactId;
         return criteria;
     }
@@ -8093,6 +8174,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         if (append && more?.disabled) return;
         const sequence = ++historySearchSequence;
+        let conditionError = '';
+        if (criteria.target !== 'manufacturing') {
+            for (const [key, value] of [['min', criteria.amountMin], ['max', criteria.amountMax]]) {
+                const input = document.getElementById('history-search-amount-' + key);
+                if (input?.validity?.badInput || (value !== undefined && (!/^\d+(?:\.\d{1,2})?$/.test(value) || !Number.isFinite(Number(value)) || Number(value) > Number.MAX_SAFE_INTEGER / 100))) conditionError = '金額は0以上・小数2桁までで指定してください。';
+            }
+            if (!conditionError && criteria.amountMin !== undefined && criteria.amountMax !== undefined && Number(criteria.amountMin) > Number(criteria.amountMax)) conditionError = '金額の下限は上限以下を指定してください。';
+        }
+        if (conditionError) {
+            historySearchView_ = null;
+            if (more) more.hidden = true;
+            if (count) count.textContent = '';
+            results.textContent = conditionError; return;
+        }
         if (criteria.dateFrom && criteria.dateTo && criteria.dateFrom > criteria.dateTo) {
             historySearchView_ = null;
             if (more) more.hidden = true;

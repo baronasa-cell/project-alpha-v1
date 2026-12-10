@@ -1121,7 +1121,34 @@
                             <option value="sales">販売</option>
                         </select>
                     </div>
-                    <p class="history-search-help">期間は完了・入庫日、未完了または日付欠落時は開始・注文日で検索します。</p>
+                    <details id="history-search-extra" class="history-search-extra">
+                        <summary>追加条件<span id="history-search-extra-summary"></span></summary>
+                        <div class="history-search-extra-fields">
+                            <div class="history-search-month-group">
+                                <label for="history-search-year">年・月から期間を設定</label>
+                                <div class="history-search-extra-row">
+                                    <input type="number" id="history-search-year" class="form-input" min="1900" max="9999" step="1" placeholder="年（例：2026）" aria-label="期間を設定する年">
+                                    <select id="history-search-month" class="form-input" aria-label="期間を設定する月">
+                                        <option value="">月指定なし（年間）</option>
+                                        <option value="1">1月</option><option value="2">2月</option><option value="3">3月</option><option value="4">4月</option><option value="5">5月</option><option value="6">6月</option><option value="7">7月</option><option value="8">8月</option><option value="9">9月</option><option value="10">10月</option><option value="11">11月</option><option value="12">12月</option>
+                                    </select>
+                                </div>
+                                <button type="button" id="history-search-set-period" class="history-search-period-button">期間に設定</button>
+                                <p class="history-search-help">期間欄に反映します。日付は直接変更でき、検索実行で反映されます。</p>
+                            </div>
+                            <div id="history-search-trade-fields">
+                                <label for="history-search-partner">取引先（部分一致）</label>
+                                <input type="text" id="history-search-partner" class="form-input" maxlength="200" placeholder="仕入先・購入先・売先" aria-describedby="history-search-extra-help">
+                                <label for="history-search-amount-min">取引の合計金額（円）</label>
+                                <div class="history-search-extra-row">
+                                    <input type="number" id="history-search-amount-min" class="form-input" min="0" step="0.01" placeholder="下限なし" aria-label="合計金額の下限">
+                                    <input type="number" id="history-search-amount-max" class="form-input" min="0" step="0.01" placeholder="上限なし" aria-label="合計金額の上限">
+                                </div>
+                            </div>
+                        </div>
+                        <p id="history-search-extra-help" class="history-search-help">取引先・金額は仕入・経費・販売が対象です。販売金額は送料・手数料を引く前の価格です。年・月は製造にも使えます。</p>
+                    </details>
+                    <p class="history-search-help">期間は完了・入庫日、未完了または日付欠落時は開始・注文日で検索します。<span id="history-search-filter-note" role="status"></span></p>
                     <div class="history-search-actions">
                     <button id="history-search-execute-btn" class="primary-btn" type="button">
                         <ion-icon name="search-outline"></ion-icon> 検索実行

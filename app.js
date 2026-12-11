@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.09.4'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.11.1'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -7526,7 +7526,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function mfPreviewText_(p) {
         return p.label + '\n' + Object.entries(p.counts).filter(([,n])=>n>0).map(([k,n])=>k+' '+n+'個').join(' ／ ') +
-            (p.receipts?.length?'\n'+p.receipts.map(r=>'入庫：'+r.quantity+'個 ／ 単価：'+historyMoney_(r.unit)).join('\n'):p.label==='部材追加'?'\n追加後の予定単価：'+historyMoney_(p.unit):p.kind==='return-extra'?'\n未完成'+p.remaining+'個の予定単価：'+historyMoney_(p.previousUnit)+' → '+historyMoney_(p.unit)+'\n完成済みの入庫単価は変更しません。':'') + (p.returns?.length ? '\n返却：'+p.returns.map(r=>r.item+' '+r.quantity+'個（'+historyMoney_(r.amount)+'）').join('、'):'')+
+            (p.receipts?.length?'\n'+p.receipts.map(r=>'入庫：'+r.quantity+'個 ／ 単価：'+historyMoney_(r.unit)+(r.amount!==undefined?' ／ 原価合計：'+historyMoney_(r.amount):'')).join('\n'):p.label==='部材追加'?'\n追加後の予定単価：'+historyMoney_(p.unit):p.kind==='return-extra'?'\n未完成'+p.remaining+'個の予定単価：'+historyMoney_(p.previousUnit)+' → '+historyMoney_(p.unit)+'\n完成済みの入庫単価は変更しません。':'') + (p.returns?.length ? '\n返却：'+p.returns.map(r=>r.item+' '+r.quantity+'個（'+historyMoney_(r.amount)+'）').join('、'):'')+
             (p.adjustment ? '\n帳簿の雑費へ'+historyMoney_(p.adjustment)+'を記録します。'+(p.adjustment<0?'費用の減額です。':'製造ロス・端数等の調整です。'):'')+
             (p.balance<0?'\n完成済み単価を維持し、負の残額は原価調整として扱います。':'')+(p.reason?'\n理由：'+p.reason:'')+
             (p.dates?.length?'\n'+p.dates.map(change=>change.field+'：'+(mfStartDay_(change.before)||'未設定')+' → '+(mfStartDay_(change.after)||'未設定')).join('\n'):'');
@@ -7693,6 +7693,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const remain = ['製造開始','製造中','テスト中','梱包中'].reduce((n,k) => n+(s.counts[k] || 0),0);
                 if (remain) lines.push('未完成分の予定単価：' + historyMoney_(row['単価']));
                 if (s.counts['完了']) lines.push('完成済み平均単価：' + historyMoney_((s.finances?.completed || 0) / 100 / s.counts['完了']));
+                if (s.costVersion===2 && s.counts['完了']) lines.push('完成済み原価総額：' + historyMoney_((s.finances?.completed || 0)/100));
                 if (s.finances?.adjustment) lines.push('製造ロス・原価調整：' + historyMoney_(s.finances.adjustment / 100));
                 return lines;
             }
@@ -7770,7 +7771,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     html += '<h3>原価の配分と帳簿記録</h3><p>引当部材費：'+escapeHtml(historyMoney_(m.input))+' ／ 返却部材費：'+escapeHtml(historyMoney_(m.returned))+
                         '<br>完成品へ配分済み：'+escapeHtml(historyMoney_(m.completed))+' ／ '+(m.remaining?'未完成分の残額：':'終了時の差額：')+escapeHtml(historyMoney_(m.balance))+
                         '<br>製造ロス・原価調整：'+escapeHtml(historyMoney_((m.state.adjustment||0)/100))+'</p>'+
-                        '<p>追加部材費は未完成分で平均配分します。破損・加工済みの部材は返却しません。完成品に配分済みの原価は入庫時点で確定しています。</p>';
+                        '<p>追加部材費は未完成分で平均配分します。破損・加工済みの部材は返却しません。完成品に配分済みの原価は入庫時点で確定しています。</p>'+
+                        (m.state.costVersion===2?'<p>原価は合計額で管理しています。表示単価を数量倍した金額とは、端数分が異なる場合があります。</p>':'');
                     if(m.pending)html+='<p role="status">処理結果の確認が必要です。製造カードから確認してください。</p>';
                     html += '<h3>開始時のBOM</h3><ul>'+m.state.bom.map(b=>'<li>'+escapeHtml(b.item)+'：1個あたり '+escapeHtml(String(b.quantity))+'</li>').join('')+'</ul>';
                 }

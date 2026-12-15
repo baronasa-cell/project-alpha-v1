@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.11.1'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.15.7'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -2639,6 +2639,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         const sheetRules = rules[sheet];
         if (!sheetRules) return null;
+        if (sheet === 'T_仕入' && !isUpdate && (typeof data.item !== 'string' || !data.item.trim())) {
+            return '「品名」を入力してください。';
+        }
         const quantityControl = document.getElementById(confFields.quantity);
         const plannedEmpty = data.status === '購入予定' && Number.isNaN(data.quantity);
         if (!isUpdate && (sheet === 'T_販売' || quantityControl?.dataset.quantitySelect === 'true') && !plannedEmpty && (!Number.isSafeInteger(data.quantity) || data.quantity < 1)) {
@@ -6633,7 +6636,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             data.date = document.getElementById('purchase-date').value;
             data.status = document.getElementById('buy-status-entry').value;
             data.vendor = document.getElementById('buy-vendor').value;
-            data.item = document.getElementById('buy-item').value;
+            data.item = document.getElementById('buy-item').value.trim();
             data.price = parseFloat(document.getElementById('buy-price').value) || 0;
             data.quantity = parseFloat(document.getElementById('buy-quantity').value) || 0;
             data.payment = document.getElementById('buy-payment').value;

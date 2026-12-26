@@ -2555,12 +2555,14 @@ input:checked + .slider:before {
     z-index: 10000;
     opacity: 0;
     visibility: hidden;
+    pointer-events: none;
     transition: opacity 0.3s ease, visibility 0.3s ease;
 }
 
 .menu-overlay.visible {
     opacity: 1;
     visibility: visible;
+    pointer-events: auto;
 }
 
 .menu-header {
@@ -2587,13 +2589,23 @@ input:checked + .slider:before {
     display: flex;
     align-items: center;
     gap: 12px;
+    width: 100%;
     padding: 14px 16px;
+    border: 0;
     border-radius: 12px;
+    background: transparent;
     color: var(--text-main);
+    font: inherit;
     font-weight: 600;
+    text-align: left;
     transition: background 0.2s;
     cursor: pointer;
     margin-bottom: 4px;
+}
+
+.side-menu button:focus-visible {
+    outline: 2px solid var(--accent-green);
+    outline-offset: 2px;
 }
 
 .menu-item:active {
@@ -2992,6 +3004,23 @@ input:checked + .slider:before {
     /* Auto process info box - Hidden on PC to save space */
     .auto-process-info {
         display: none; 
+    }
+
+    /* PCでは販売登録の説明だけを表示する */
+    #tab-sales .auto-process-info {
+        display: block;
+        padding: 8px 10px;
+        margin-bottom: 10px;
+        line-height: 1.45;
+    }
+
+    #tab-sales .auto-process-info p {
+        margin-bottom: 3px;
+    }
+
+    #tab-sales .auto-process-info li {
+        margin-bottom: 0;
+        overflow-wrap: anywhere;
     }
 
     /* History list grid in right column & Stock list */

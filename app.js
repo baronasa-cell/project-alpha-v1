@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.15.7'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.24.1'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -26,13 +26,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     let dashboardSelectedMonth = null; // グラフ内の選択月。共通期間・帳票とは独立
 
     let isStocktakeMode = false;
-    let stocktakeData = {}; // { itemName: { actual: number, diff: number } }
+    let stocktakeData = Object.create(null); // { itemName: { actual: number, diff: number } }
     const STOCKTAKE_CYCLE_DAYS = 30; // サイクルカウントの基準日数
 
-    let pendingStockChanges = {
-        thresholds: {}, // itemName -> newValue
-        statuses: {}    // itemName -> newValue (0 or 1)
-    };
+    let qaStockSettingsSaving = false;
+    const pendingStockChanges = {thresholds:Object.create(null), statuses:Object.create(null)};
 
     let html5QrCode = null; // Scanner instance
 
@@ -45,7 +43,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // マスタ編集用スキーマ定義 (提案7・マスター管理強化)
     const MASTER_SCHEMAS = {
         'M_商品': {
-            key: '品名',
+            key: '商品ID',
             fields: [
                 { name: '商品ID', type: 'text', visible: true, editable: false, required: true, auto: true },
                 { name: '表示順', type: 'number', visible: true, editable: true, required: true },
@@ -117,7 +115,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             ]
         },
         'T_在庫集計': {
-            key: '品名',
+            key: '商品ID',
             fields: [
                 { name: '優先度', type: 'number', visible: true, editable: true, required: true },
                 { name: '表示順', type: 'number', visible: true, editable: true, required: true },
@@ -295,6 +293,47 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     //* --- 利益・進捗バッジ --- */
 
+    function isQaStockProductId_(value) {
+        return typeof value === 'string' && value !== '' && value === value.trim();
+    }
+
+    function uniqueQaStockMatch_(rows, field, value) {
+        const matches = rows.filter(row => row[field] === value);
+        return matches.length === 1 ? matches[0] : undefined;
+    }
+
+    function qaStockProductForRow_(products, row) {
+        const id = row['商品ID'];
+        return isQaStockProductId_(id) ? uniqueQaStockMatch_(products, '商品ID', id) : undefined;
+    }
+
+    function qaStockWithProductInfo_(row, products) {
+        const product = qaStockProductForRow_(products, row);
+        return product ? {
+            ...row, '保管場所': product['保管場所'] || '', 'QR/バーコード': product['QR/バーコード'] || ''
+        } : row;
+    }
+
+    function readQaStockById_(products, stocks, name, explicitId = '') {
+        let id = explicitId;
+        if (id === '') {
+            const matches = products.filter(product => product['品名'] === name);
+            if (!matches.length) return { known: false };
+            if (matches.length !== 1 || !qaStockProductForRow_(products, matches[0])) return { known: true };
+            id = matches[0]['商品ID'];
+        }
+        if (!isQaStockProductId_(id)) return { known: true };
+        const row = uniqueQaStockMatch_(stocks, '商品ID', id);
+        const amount = row?.['現在庫数'];
+        const numeric = (typeof amount === 'number' || (typeof amount === 'string' && amount.trim() !== '')) &&
+            Number.isFinite(Number(amount)) && Number(amount) >= 0;
+        return { known: true, row: numeric ? row : undefined };
+    }
+
+    function readQaFormStock_(name, id) {
+        return readQaStockById_(currentMasters['M_商品'] || [], currentMasters['T_在庫集計'] || [], name, id ?? '');
+    }
+
     async function initSystem(scope = 'all', options = {}) {
         const requestSequence = ++displayRequestSequence_;
         console.log(`Fetching system init data (scope: ${scope}, skipMasters: ${options.skipMasters})...`);
@@ -321,18 +360,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
                 currentMasters = Object.assign({}, currentMasters, masters);
 
-                // 在庫集計のデータ拡張 (商品ID, 保管場所の紐付け)
                 if (currentMasters['T_在庫集計'] && currentMasters['M_商品']) {
-                    const itemMap = {};
-                    currentMasters['M_商品'].forEach(m => itemMap[m['品名']] = m);
-                    currentMasters['T_在庫集計'].forEach(r => {
-                        const m = itemMap[r['品名']];
-                        if (m) {
-                            r['商品ID'] = m['商品ID'] || '';
-                            r['保管場所'] = m['保管場所'] || '';
-                            r['QR/バーコード'] = m['QR/バーコード'] || '';
-                        }
-                    });
+                    currentMasters['T_在庫集計'] = currentMasters['T_在庫集計']
+                        .map(row => qaStockWithProductInfo_(row, currentMasters['M_商品']));
                 }
 
                 // 全体取得時の新しい在庫を、以前の部分取得の在庫で上書きしない。
@@ -636,7 +666,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     function loadMastersFromCache() {
         try {
             if (localStorage.getItem('inventory_cache_state') === 'pending') return;
-            const cached = localStorage.getItem('inventory_masters_cache');
+            const cached = localStorage.getItem('inventory_masters_id_lookup_cache');
             if (cached) {
                 currentMasters = JSON.parse(cached);
                 console.log("Masters loaded from cache.");
@@ -657,7 +687,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     function loadHistoryFromCache() {
         try {
             if (localStorage.getItem('inventory_cache_state') === 'pending') return false;
-            const cached = localStorage.getItem('inventory_history_cache');
+            const cached = localStorage.getItem('inventory_history_id_lookup_cache');
             if (cached) {
                 lastRawData = JSON.parse(cached);
                 console.log("History loaded from cache.");
@@ -701,13 +731,13 @@ document.addEventListener('DOMContentLoaded', async () => {
                 lastRawData['T_在庫集計'] = [headers, ...stocks.map(row => headers.map(key => row[key] ?? ''))];
             }
             const masters = JSON.stringify(currentMasters), history = JSON.stringify(lastRawData);
-            const masterChanged = localStorage.getItem('inventory_masters_cache') !== masters;
-            const historyChanged = localStorage.getItem('inventory_history_cache') !== history;
+            const masterChanged = localStorage.getItem('inventory_masters_id_lookup_cache') !== masters;
+            const historyChanged = localStorage.getItem('inventory_history_id_lookup_cache') !== history;
             if (!masterChanged && !historyChanged && localStorage.getItem('inventory_cache_state') !== 'pending') return;
             // 一方だけ保存できた場合は、次回起動で不整合な組を表示しない。
             localStorage.setItem('inventory_cache_state', 'pending');
-            if (masterChanged) localStorage.setItem('inventory_masters_cache', masters);
-            if (historyChanged) localStorage.setItem('inventory_history_cache', history);
+            if (masterChanged) localStorage.setItem('inventory_masters_id_lookup_cache', masters);
+            if (historyChanged) localStorage.setItem('inventory_history_id_lookup_cache', history);
             localStorage.setItem('inventory_cache_state', 'ready');
         } catch (e) {
             console.warn('Failed to save display cache:', e);
@@ -1314,6 +1344,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     }
 
+    function setSideMenuOpen_(open, focusTarget) {
+        const sideMenu = document.getElementById('side-menu');
+        const openButton = document.getElementById('menu-open-btn');
+        if (!sideMenu || !openButton) return;
+        sideMenu.inert = !open;
+        sideMenu.classList.toggle('open', open);
+        document.getElementById('menu-overlay')?.classList.toggle('visible', open);
+        openButton.setAttribute('aria-expanded', String(open));
+        const target = focusTarget || (open ? document.getElementById('menu-close-btn') : openButton);
+        target?.focus({ preventScroll: true });
+    }
+
     function setupNavigation() {
         const navItems = document.querySelectorAll('.nav-item');
         const tabContents = document.querySelectorAll('.tab-content');
@@ -1342,7 +1384,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 // 棚卸モード中に他タブへ移動したらモードを終了する
                 if (targetId !== 'inventory' && isStocktakeMode) {
                     isStocktakeMode = false;
-                    stocktakeData = {};
+                    stocktakeData = Object.create(null);
                     const stocktakeBar = document.getElementById('stocktake-bar');
                     if (stocktakeBar) stocktakeBar.style.display = 'none';
                     const stocktakeToggle = document.getElementById('stocktake-mode-toggle');
@@ -1385,26 +1427,26 @@ document.addEventListener('DOMContentLoaded', async () => {
         const menuOpenBtn = document.getElementById('menu-open-btn');
         const menuCloseBtn = document.getElementById('menu-close-btn');
 
-        if (menuOpenBtn) {
-            menuOpenBtn.addEventListener('click', () => {
-                sideMenu.classList.add('open');
-                menuOverlay.classList.add('visible');
-            });
-        }
-
-        if (menuCloseBtn) {
-            menuCloseBtn.addEventListener('click', () => {
-                sideMenu.classList.remove('open');
-                menuOverlay.classList.remove('visible');
-            });
-        }
-
-        if (menuOverlay) {
-            menuOverlay.addEventListener('click', () => {
-                sideMenu.classList.remove('open');
-                menuOverlay.classList.remove('visible');
-            });
-        }
+        menuOpenBtn?.addEventListener('click', () => setSideMenuOpen_(true));
+        menuCloseBtn?.addEventListener('click', () => setSideMenuOpen_(false));
+        menuOverlay?.addEventListener('click', () => setSideMenuOpen_(false));
+        sideMenu?.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                setSideMenuOpen_(false);
+            } else if (event.key === 'Tab') {
+                const buttons = [...sideMenu.querySelectorAll('button:not(:disabled)')]
+                    .filter(button => button.getClientRects().length);
+                const first = buttons[0];
+                const last = buttons[buttons.length - 1];
+                const boundary = event.shiftKey ? first : last;
+                if (event.target === boundary) {
+                    event.preventDefault();
+                    (event.shiftKey ? last : first).focus();
+                }
+            }
+        });
 
         // メニュー内アイテムのクリック処理
         const menuSettingsBtn = document.getElementById('menu-settings-btn');
@@ -1413,31 +1455,28 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         if (menuSettingsBtn) {
             menuSettingsBtn.addEventListener('click', () => {
-                sideMenu.classList.remove('open');
-                menuOverlay.classList.remove('visible');
                 if (settingsModal) {
                     settingsModal.classList.add('active');
                     renderMasterList('system');
                 }
+                setSideMenuOpen_(false, document.getElementById('settings-close-btn'));
             });
         }
 
         if (menuMasterBtn) {
             menuMasterBtn.addEventListener('click', () => {
-                sideMenu.classList.remove('open');
-                menuOverlay.classList.remove('visible');
                 if (settingsModal) {
                     settingsModal.classList.add('active');
                     renderMasterList('master');
                 }
+                setSideMenuOpen_(false, document.getElementById('settings-close-btn'));
             });
         }
 
         const menuRebuildStockBtn = document.getElementById('menu-rebuild-stock-btn');
         if (menuRebuildStockBtn) {
             menuRebuildStockBtn.addEventListener('click', async () => {
-                sideMenu.classList.remove('open');
-                menuOverlay.classList.remove('visible');
+                setSideMenuOpen_(false);
 
                 if (!confirm('在庫の全再集計を実行しますか？\n(スプレッドシートの手修正内容が在庫合計に反映されます)')) return;
 
@@ -1563,7 +1602,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (stocktakeBar) stocktakeBar.style.display = isStocktakeMode ? 'flex' : 'none';
 
                 // 棚卸モード開始時にセッション状態をリセット
-                stocktakeData = {};
+                stocktakeData = Object.create(null);
                 stocktakeSession.verifiedItems.clear();
 
                 // 再描画
@@ -1588,24 +1627,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         const stocktakeSubmit = document.getElementById('stocktake-submit');
         if (stocktakeSubmit) {
             stocktakeSubmit.addEventListener('click', async () => {
-                const verifiedNames = Array.from(stocktakeSession.verifiedItems);
-                if (verifiedNames.length === 0) return alert("確認済みの品目がありません。品目横のチェックアイコンを押して確認済みにしてください。");
-                if (!confirm(`${verifiedNames.length}件の棚卸を確定します。よろしいですか？`)) return;
+                const verifiedIds = Array.from(stocktakeSession.verifiedItems);
+                if (verifiedIds.length === 0) return alert("確認済みの品目がありません。品目横のチェックアイコンを押して確認済みにしてください。");
+                if (!confirm(`${verifiedIds.length}件の棚卸を確定します。よろしいですか？`)) return;
 
                 stocktakeSubmit.disabled = true;
                 const originalHTML = stocktakeSubmit.innerHTML;
                 stocktakeSubmit.innerHTML = '<ion-icon name="sync-outline" class="spinning"></ion-icon> 登録中...';
                 try {
-                    const targets = verifiedNames.map(n => {
-                        const saved = stocktakeData[n];
-                        const currentQty = parseFloat((currentMasters['T_在庫集計'].find(m => m['品名'] === n) || {})['現在庫数']) || 0;
-                        return {
-                            itemName: n,
-                            actualQty: saved ? saved.actual : currentQty,
-                            logicalQty: currentQty,
-                            diffQty: saved ? saved.diff : 0
-                        };
-                    });
+                    const targets = qaStocktakeTargets_(verifiedIds, stocktakeData);
                     const res = await fetchAPI('registerStocktake', { stocktakeData: targets, note: document.getElementById('stocktake-note').value });
                     if (res.status === 'success') {
                         showToast("棚卸が完了しました。");
@@ -1619,7 +1649,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         if (stocktakeBar) stocktakeBar.style.display = 'none';
 
                         // セッションリセット
-                        stocktakeData = {};
+                        stocktakeData = Object.create(null);
                         stocktakeSession.verifiedItems.clear();
 
                         await initSystem();
@@ -1885,8 +1915,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             const category = String(p['カテゴリ'] || p['商品区分'] || "").toLowerCase();
 
             // マスタからJANコードとIDを補完して検索対象にする
-            const itemInMaster = (currentMasters['M_商品'] || []).find(m => m['品名'] === p['品名']);
-            const id = String((itemInMaster && itemInMaster['商品ID']) || p['商品ID'] || "").toLowerCase();
+            const itemInMaster = qaStockProductForRow_(currentMasters['M_商品'] || [], p);
+            const id = String(p['商品ID'] || "").toLowerCase();
             const barcode = String((itemInMaster && itemInMaster['QR/バーコード']) || p['QR/バーコード'] || "").toLowerCase();
             const location = String(p['保管場所'] || (itemInMaster && itemInMaster['保管場所']) || "").toLowerCase();
 
@@ -2368,10 +2398,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         const qty = parseFloat(quantity) || 0;
-        const stockItem = (currentMasters['T_在庫集計'] || []).find(s => s['品名'] === itemName);
+        const {row: stockItem, known} = readQaFormStock_(itemName);
 
         if (!stockItem) {
-            container.style.display = 'none';
+            container.style.display = known ? 'block' : 'none';
+            resultDiv.textContent = known ? '商品IDで在庫を確認できません。' : '';
             return;
         }
 
@@ -2437,7 +2468,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         fields.push([({ 'T_仕入': '仕入日', 'T_経費': '注文日', 'T_製造': '製造開始日', 'T_販売': '販売開始日' })[sheet] || '日付', text(data.date)]);
         if (sheet !== 'T_製造') fields.push([sheet === 'T_販売' ? '販売総額' : '合計金額', money(data.price)]);
         if (sheet === 'T_仕入' || sheet === 'T_経費') fields.push([sheet === 'T_仕入' ? '仕入先' : '購入先', text(data.vendor)]);
-        if (sheet === 'T_経費') fields.push(['仕訳', text(data.account)]);
+        if (sheet === 'T_経費') {
+            fields.push(['仕訳', text(data.account)]);
+            const stock = data['管理対象'] ?? data.isStock;
+            if (stock !== undefined) fields.push(['在庫管理', stock == 1 ? '在庫対象' : '対象外']);
+        }
         if (sheet === 'T_販売') fields.push(['売先', text(data.buyer)], ['発送方法', text(data.shipping)], ['送料', mode==='update'&&data.shippingCost===undefined?'未確認':money(data.shippingCost)]);
         fields.push([mode === 'new' ? 'ステータス' : 'ステータス変更', mode === 'new' ? text(data.status) : text(oldStatus) + ' → ' + text(data.status)]);
         for (const change of data.mfDateChanges || []) fields.push([change.label, (change.before||'未設定')+' → '+(change.after||'未設定')]);
@@ -2577,6 +2612,16 @@ document.addEventListener('DOMContentLoaded', async () => {
                         return;
                     }
 
+                    if (conf.sheet === 'T_製造' && (true /* QA_MANUFACTURING_BOM_IDS */)) {
+                        try {
+                            payload.qaBomSignature = (await loadQaFormBom_(payload.item)).signature;
+                        } catch (error) {
+                            showToast(error.message, 'error');
+                            return;
+                        }
+                        if (document.getElementById('make-item').value !== payload.item ||
+                            Number(document.getElementById('make-quantity').value) !== payload.quantity) return;
+                    }
                     const confirmation = confirmTransaction_(conf.sheet, 'new', payload);
                     if (confirmation === false || (confirmation !== true && !await confirmation)) return;
                     await handleSubmission(btn, conf.sheet, payload);
@@ -2653,7 +2698,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // 必須チェック
             if (rule.required) {
-                // 購入予定の場合はすべての必須チェックをスキップ (提案30: 柔軟なワークフロー)
+                // 購入予定の必須チェックを緩和する。新規仕入の品名は上で確認済み。
                 const isPlanned = (data.status === '購入予定');
 
                 if (!isPlanned) {
@@ -2750,7 +2795,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         let mfStorageKey = '';
         if (sheet === 'T_製造') {
             mfStorageKey = 'inventory_mf_start_' + GAS_URL;
-            const signature = JSON.stringify(data);
+            // BOMの再照合で証明値が変わっても、再送には同じ処理番号を使う。
+            const { qaBomSignature, ...requestFields } = data;
+            const signature = JSON.stringify(requestFields);
             let saved;
             try { saved = JSON.parse(localStorage.getItem(mfStorageKey) || 'null'); } catch (_) {}
             data.requestId = saved?.signature === signature ? saved.id : mfRequestId_();
@@ -2857,6 +2904,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (e) {
             console.error(e);
             showToast("登録失敗: " + e.message, 'error');
+            if (sheet === 'T_製造' && data.qaBomSignature) {
+                qaFormBomRequest_ = null;
+                updateBOMCheck(document.getElementById('make-item').value, document.getElementById('make-quantity').value);
+            }
             btn.innerHTML = originalHTML;
             btn.disabled = false;
         } finally {
@@ -2907,6 +2958,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         }).join('');
     }
 
+    function qaStocktakeTargets_(ids, counted) {
+        return ids.map(productId => {
+            const snapshot = counted[productId];
+            if (!isQaStockProductId_(productId) || !snapshot) throw new Error('棚卸した商品IDと数量を確認してください。');
+            const {itemName, logicalQty, actualQty, diff} = snapshot;
+            return {itemName, productId, logicalQty, actualQty, diffQty:diff};
+        });
+    }
+
     function renderStockList(stockData) {
         const container = document.getElementById('stock-list-body');
         const badge = document.querySelector('.count-badge');
@@ -2929,7 +2989,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
                     isRecent = diffDays <= cycleDays;
                 }
-                const isVerifiedInSession = stocktakeSession.verifiedItems.has(row['品名']);
+                const isVerifiedInSession = stocktakeSession.verifiedItems.has(row['商品ID']);
                 return !isRecent && !isVerifiedInSession;
             });
         }
@@ -2947,6 +3007,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const progressByItem = isStocktakeMode ? new Map() : collectInventoryProgress(lastHistoryData?.history);
         safeData.forEach(row => {
             const itemName = row['品名'];
+            const productId = row['商品ID'];
             const category = row['カテゴリ'] || row['商品区分'] || '';
             const rawQty = parseFloat(row['現在庫数']);
             const stockQty = isNaN(rawQty) ? 0 : rawQty;
@@ -2957,16 +3018,16 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             const lastStocktakeDate = row['最終棚卸日'] ? new Date(row['最終棚卸日']) : null;
             const isRecent = lastStocktakeDate && (Math.abs(now - lastStocktakeDate) / (1000 * 60 * 60 * 24) <= 30);
-            const isVerified = isRecent || stocktakeSession.verifiedItems.has(itemName);
+            const isVerified = isRecent || stocktakeSession.verifiedItems.has(productId);
 
             const card = document.createElement('div');
             card.className = 'stock-item-card';
             if (!useFlag) card.classList.add('inactive-row');
             if (isVerified && isStocktakeMode) card.classList.add('verified-row');
 
-            const itemInMaster = (currentMasters['M_商品'] || []).find(m => m['品名'] === itemName);
+            const itemInMaster = qaStockProductForRow_(currentMasters['M_商品'] || [], row);
             const imageUrl = safeHttpsUrl(itemInMaster?.['画像URL']);
-            const itemID = (itemInMaster && itemInMaster['商品ID']) || row['商品ID'] || '';
+            const itemID = row['商品ID'] || '';
             const location = row['保管場所'] || (itemInMaster && itemInMaster['保管場所']) || '';
             const barcode = (itemInMaster && itemInMaster['QR/バーコード']) || row['QR/バーコード'] || '';
 
@@ -2977,8 +3038,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             if (isStocktakeMode) {
                 // ---- 棚卸モードのカード ----
-                const saved = stocktakeData[itemName];
-                const currentActual = saved ? saved.actual : stockQty;
+                const saved = stocktakeData[productId];
+                const currentActual = saved ? saved.actualQty : stockQty;
                 const currentDiff = saved ? saved.diff : 0;
 
                 let diffText = currentDiff > 0 ? '+' + currentDiff : String(currentDiff);
@@ -3022,13 +3083,15 @@ document.addEventListener('DOMContentLoaded', async () => {
 
                 const stepperPlaceholder = card.querySelector('.stepper-placeholder');
                 const verifyBtn = card.querySelector('.verify-btn');
+                const validId = isQaStockProductId_(productId) &&
+                    Boolean(uniqueQaStockMatch_(currentMasters['T_在庫集計'], '商品ID', productId));
 
                 const stepper = createStepper(currentActual, (newVal) => {
                     const diff = newVal - stockQty;
-                    stocktakeData[itemName] = { actual: newVal, diff: diff };
+                    stocktakeData[productId] = { itemName, logicalQty:stockQty, actualQty:newVal, diff };
 
-                    if (!stocktakeSession.verifiedItems.has(itemName)) {
-                        stocktakeSession.verifiedItems.add(itemName);
+                    if (!stocktakeSession.verifiedItems.has(productId)) {
+                        stocktakeSession.verifiedItems.add(productId);
                         verifyBtn.classList.add('verified');
                         card.classList.add('verified-row');
                         verifyBtn.querySelector('ion-icon').setAttribute('name', 'checkmark-done');
@@ -3042,26 +3105,31 @@ document.addEventListener('DOMContentLoaded', async () => {
                 });
                 stepperPlaceholder.appendChild(stepper);
 
+                if (!validId) {
+                    verifyBtn.disabled = true;
+                    verifyBtn.title = '在庫集計の商品IDを確認してください';
+                    stepper.querySelectorAll('input, button').forEach(control => { control.disabled = true; });
+                }
                 verifyBtn.addEventListener('click', () => {
-                    const currentlyVerified = stocktakeSession.verifiedItems.has(itemName);
+                    const currentlyVerified = stocktakeSession.verifiedItems.has(productId);
                     if (currentlyVerified) {
-                        stocktakeSession.verifiedItems.delete(itemName);
+                        stocktakeSession.verifiedItems.delete(productId);
                         verifyBtn.classList.remove('verified');
                         card.classList.remove('verified-row');
                         verifyBtn.querySelector('ion-icon').setAttribute('name', 'checkmark');
                         const input = stepper.querySelector('input');
                         input.value = stockQty;
-                        delete stocktakeData[itemName];
+                        delete stocktakeData[productId];
                         const diffBadge = card.querySelector('.diff-badge');
                         diffBadge.textContent = '0';
                         diffBadge.className = 'diff-badge diff-zero';
                     } else {
-                        stocktakeSession.verifiedItems.add(itemName);
+                        stocktakeSession.verifiedItems.add(productId);
                         verifyBtn.classList.add('verified');
                         card.classList.add('verified-row');
                         verifyBtn.querySelector('ion-icon').setAttribute('name', 'checkmark-done');
-                        if (!stocktakeData[itemName]) {
-                            stocktakeData[itemName] = { actual: stockQty, diff: 0 };
+                        if (!stocktakeData[productId]) {
+                            stocktakeData[productId] = { itemName, logicalQty:stockQty, actualQty:stockQty, diff:0 };
                         }
                     }
                     updateStocktakeSummary();
@@ -3070,9 +3138,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             } else {
                 // ---- 通常モードのカード ----
                 const isDanger = stockQty < threshold;
-                const pendingThreshold = pendingStockChanges.thresholds[itemName];
+                const pendingThreshold = pendingStockChanges.thresholds[productId];
                 const displayThreshold = (pendingThreshold !== undefined) ? pendingThreshold : threshold;
-                const pendingStatus = pendingStockChanges.statuses[itemName];
+                const pendingStatus = pendingStockChanges.statuses[productId];
                 const currentUseFlag = (pendingStatus !== undefined) ? (pendingStatus !== 0) : useFlag;
 
                 const isThresholdDirty = pendingThreshold !== undefined;
@@ -3142,9 +3210,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const stepper = createStepper(displayThreshold, (newThreshold) => {
                     const original = threshold;
                     if (!isNaN(newThreshold) && newThreshold !== original) {
-                        pendingStockChanges.thresholds[itemName] = newThreshold;
+                        pendingStockChanges.thresholds[productId] = newThreshold;
                     } else {
-                        delete pendingStockChanges.thresholds[itemName];
+                        delete pendingStockChanges.thresholds[productId];
                     }
                     const danger = stockQty < (isNaN(newThreshold) ? threshold : newThreshold);
                     statusIconWrap.innerHTML = `
@@ -3154,17 +3222,17 @@ document.addEventListener('DOMContentLoaded', async () => {
                     `;
                     stockValCell.style.color = danger ? '#ef4444' : 'var(--accent-green)';
                     updateStockUpdateBar();
-                    const isDirty = pendingStockChanges.thresholds[itemName] !== undefined || pendingStockChanges.statuses[itemName] !== undefined;
+                    const isDirty = pendingStockChanges.thresholds[productId] !== undefined || pendingStockChanges.statuses[productId] !== undefined;
                     card.classList.toggle('is-dirty-row', isDirty);
-                    saveBtn.classList.toggle('is-dirty', pendingStockChanges.thresholds[itemName] !== undefined);
+                    saveBtn.classList.toggle('is-dirty', pendingStockChanges.thresholds[productId] !== undefined);
                 });
                 stepperPlaceholder.appendChild(stepper);
 
                 saveBtn.addEventListener('click', () => {
-                    if (pendingStockChanges.thresholds[itemName] !== undefined) {
+                    if (pendingStockChanges.thresholds[productId] !== undefined) {
                         const original = threshold;
                         stepper.querySelector('input').value = original;
-                        delete pendingStockChanges.thresholds[itemName];
+                        delete pendingStockChanges.thresholds[productId];
                         const danger = stockQty < original;
                         statusIconWrap.innerHTML = `
                             <ion-icon name="${danger ? 'alert-circle' : 'checkmark-circle'}" 
@@ -3172,27 +3240,34 @@ document.addEventListener('DOMContentLoaded', async () => {
                                        title="${danger ? '在庫不足' : '在庫あり'}"></ion-icon>
                         `;
                         stockValCell.style.color = danger ? '#ef4444' : 'var(--accent-green)';
-                        const isDirty = pendingStockChanges.statuses[itemName] !== undefined;
+                        const isDirty = pendingStockChanges.statuses[productId] !== undefined;
                         card.classList.toggle('is-dirty-row', isDirty);
                         saveBtn.classList.toggle('is-dirty', false);
                         updateStockUpdateBar();
                     }
                 });
 
+                if (!isQaStockProductId_(productId) ||
+                    !uniqueQaStockMatch_(currentMasters['T_在庫集計'], '商品ID', productId)) {
+                    stepper.querySelectorAll('input, button').forEach(control => { control.disabled = true; });
+                    saveBtn.disabled = true;
+                    archiveBtn.disabled = true;
+                    archiveBtn.title = '在庫集計の商品IDを確認してください';
+                }
                 archiveBtn.addEventListener('click', () => {
-                    const currentStatus = (pendingStockChanges.statuses[itemName] !== undefined) ? pendingStockChanges.statuses[itemName] : (useFlag ? 1 : 0);
+                    const currentStatus = (pendingStockChanges.statuses[productId] !== undefined) ? pendingStockChanges.statuses[productId] : (useFlag ? 1 : 0);
                     const newStatus = currentStatus === 1 ? 0 : 1;
                     if (newStatus === (useFlag ? 1 : 0)) {
-                        delete pendingStockChanges.statuses[itemName];
+                        delete pendingStockChanges.statuses[productId];
                     } else {
-                        pendingStockChanges.statuses[itemName] = newStatus;
+                        pendingStockChanges.statuses[productId] = newStatus;
                     }
                     const isNowActive = newStatus === 1;
                     archiveBtn.querySelector('ion-icon').setAttribute('name', isNowActive ? 'archive-outline' : 'refresh-outline');
                     archiveBtn.title = isNowActive ? '廃盤にする' : '復活させる';
-                    const isDirty = pendingStockChanges.thresholds[itemName] !== undefined || pendingStockChanges.statuses[itemName] !== undefined;
+                    const isDirty = pendingStockChanges.thresholds[productId] !== undefined || pendingStockChanges.statuses[productId] !== undefined;
                     card.classList.toggle('is-dirty-row', isDirty);
-                    archiveBtn.classList.toggle('is-dirty', pendingStockChanges.statuses[itemName] !== undefined);
+                    archiveBtn.classList.toggle('is-dirty', pendingStockChanges.statuses[productId] !== undefined);
                     updateStockUpdateBar();
                 });
             }
@@ -3452,7 +3527,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function handleBulkUpdate(type) {
-        const updates = pendingStockChanges[type];
+        if (qaStockSettingsSaving) return;
+        const updates = {...pendingStockChanges[type]};
         const count = Object.keys(updates).length;
         if (count === 0) return;
 
@@ -3461,6 +3537,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             : `${count}件の廃盤/復活設定を確定しますか？`;
 
         if (!confirm(confirmMsg)) return;
+        qaStockSettingsSaving = true;
 
         const btn = document.getElementById(type === 'thresholds' ? 'bulk-update-threshold' : 'bulk-update-status');
         const originalHTML = btn.innerHTML;
@@ -3469,6 +3546,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         try {
             const payload = {
+                byProductId: true,
                 thresholdUpdates: type === 'thresholds' ? updates : null,
                 statusUpdates: type === 'statuses' ? updates : null
             };
@@ -3477,18 +3555,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (res.status === 'success') {
                 showToast(`${count}件の更新を完了しました`);
 
-                // ローカルマスタの更新
-                for (const itemName in updates) {
-                    const masterIdx = currentMasters['T_在庫集計'].findIndex(m => m['品名'] === itemName);
-                    if (masterIdx !== -1) {
-                        const key = type === 'thresholds' ? '閾値' : '使用FLG';
-                        currentMasters['T_在庫集計'][masterIdx][key] = updates[itemName];
-                    }
+                qaSyncProductSettings_(res.data);
+                for (const [id,value] of Object.entries(updates)) {
+                    if (pendingStockChanges[type][id] === value) delete pendingStockChanges[type][id];
                 }
-                saveMastersToCache(currentMasters);
-
-                // 変更内容をクリア
-                pendingStockChanges[type] = {};
                 updateStockUpdateBar();
                 updateNavBadges();
 
@@ -3501,6 +3571,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (e) {
             alert('一括更新に失敗しました: ' + e.message);
         } finally {
+            qaStockSettingsSaving = false;
             btn.innerHTML = originalHTML;
             btn.disabled = false;
         }
@@ -3748,7 +3819,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     ${tab === 'manufacturing' ? '<span class="badge badge-secondary">従来方式</span>' : ''}
                     ${(tab === 'sales' && item['売先']) ? `<span class="badge badge-buyer">${escapeHtml(item['売先'])}</span>` : ''}
                     ${(tab === 'sales' && item['送料負担区分'] == 1) ? '<span class="badge badge-warning">落札者負担</span>' : ''}
-                    ${(tab === 'expense' && item['管理対象'] == 1) ? '<span class="badge badge-info"><ion-icon name="cube-outline"></ion-icon> 在庫対象</span>' : ''}
+                    ${tab === 'expense' ? '<span class="badge badge-info">' + (item['管理対象'] == 1 ? '在庫対象' : '対象外') + '</span>' : ''}
                     ${(tab === 'expense' && item['レシート'] == 1) ? '<span class="badge badge-secondary"><ion-icon name="receipt-outline"></ion-icon> レシート有</span>' : ''}
                     ${item['ステータス'] === '購入予定' ? '<span class="badge badge-planned">購入予定</span>' : ''}
                     ${(tab === 'manufacturing' && !['完了', 'キャンセル'].includes(item['ステータス'])) ? '<span class="badge badge-info">パーツ引当済</span>' : ''}
@@ -3837,6 +3908,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                     ${createInputHtml('仕訳', '仕訳', item['仕訳'], 'exp-account', null, !isPlanned)}
                     ${createInputHtml('支払方法', '支払方法', item['支払方法'], 'exp-payment', null, !isPlanned)}
                     <div class="input-group mini">${generateStatusSelect(id, '経費', item['ステータス'])}</div>
+                    ${['購入予定', '注文済み'].includes(String(item['ステータス'] || '').trim()) && !item['完了日'] ?
+                        '<label class="input-group mini"><span>在庫管理</span><select class="qa-expense-stock" data-current="' +
+                        (item['管理対象'] == 1 ? 1 : 0) + '"><option value="0"' + (item['管理対象'] == 1 ? '' : ' selected') +
+                        '>対象外</option><option value="1"' + (item['管理対象'] == 1 ? ' selected' : '') + '>在庫対象</option></select></label>' : ''}
                 </div>
                 <div class="history-inputs-grid" style="grid-template-columns: 1fr; margin-top: 5px;">
                     <label style="display: flex; align-items: center; gap: 8px; font-size: 0.9em; color: var(--text-secondary); cursor: pointer;">
@@ -4181,7 +4256,20 @@ document.addEventListener('DOMContentLoaded', async () => {
             } else if (currentTab === 'expense') {
                 finalData.date = dateUpdates['注文日'] || dateUpdates['登録日'];
                 finalData.vendor = dateUpdates['購入先'];
-                finalData.price = (isPlanned && (dateUpdates['合計金額'] === '' || dateUpdates['合計金額'] === undefined)) ? 0 : (parseFloat(dateUpdates['合計金額']) || 0);
+                // 読み取り専用の表示ラベルや書式付き文字列を保存金額として扱わない。
+                delete dateUpdates['金額'];
+                const amountInput = card.querySelector('input.note-input[data-header="合計金額"]');
+                const savedExpense = lastHistoryData?.history?.['T_経費']?.find(row => String(row['経費ID']) === String(id));
+                const rawAmount = amountInput ? amountInput.value : savedExpense?.['合計金額'];
+                const amountText = String(rawAmount ?? '').trim();
+                const amount = amountText === '' ? NaN : Number(amountText);
+                finalData.price = Number.isFinite(amount) ? amount : NaN;
+                if (amountInput?.validity.badInput || (newStatus === '完了' && !Number.isFinite(finalData.price))) {
+                    alert(amountInput ? '合計金額を入力してください。' : '保存済みの合計金額を確認できません。同期して再確認してください。');
+                    return;
+                }
+                if (amountInput) dateUpdates['合計金額'] = Number.isFinite(finalData.price) ? finalData.price : '';
+                else delete dateUpdates['合計金額'];
                 finalData.quantity = (isPlanned && (dateUpdates['数量'] === '' || dateUpdates['数量'] === undefined)) ? 1 : (parseFloat(dateUpdates['数量']) || 0);
                 finalData.payment = dateUpdates['支払方法'];
                 finalData.account = dateUpdates['仕訳'] || btn.getAttribute('data-account');
@@ -4203,7 +4291,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 finalData.type = btn.getAttribute('data-is-personal') === 'true' ? 'personal' : 'business';
             }
 
-            const error = validateData(sheetName, finalData, true);
+            // 完了以外は、未確定の金額でも従来どおりステータス等を更新できる。
+            const validationData = currentTab === 'expense' && Number.isNaN(finalData.price) ? {...finalData, price:0} : finalData;
+            const error = validateData(sheetName, validationData, true);
             if (error) {
                 alert(error);
                 btn.innerHTML = originalHTML;
@@ -4222,7 +4312,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         });
 
-        if (dateUpdates['管理対象'] !== undefined) confirmationData['管理対象'] = dateUpdates['管理対象'];
+        const expenseStockControl = currentTab === 'expense' ? card.querySelector('.qa-expense-stock') : null;
+        let expenseStock;
+        if (expenseStockControl) {
+            const from = Number(expenseStockControl.dataset.current);
+            const to = Number(expenseStockControl.value);
+            confirmationData['管理対象'] = to;
+            if (from !== to) expenseStock = { from, to, status: oldStatus };
+        }
         const confirmation = confirmTransaction_(sheetName, 'update', confirmationData, oldStatus, id);
         if (confirmation === false || (confirmation !== true && !await confirmation)) return;
 
@@ -4239,7 +4336,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 updates: {
                     status: newStatus,
                     dates: dateUpdates,
-                    ...(purchaseRefund ? { purchaseRefund } : {})
+                    ...(purchaseRefund ? { purchaseRefund } : {}),
+                    ...(expenseStock ? { expenseStock } : {})
                 },
                 scope: refreshScope
             });
@@ -4282,7 +4380,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     const processed = processClientData(lastRawData);
                     lastHistoryData = processed;
                     renderAllHistory(processed);
-                    if ((id.startsWith('P') || id.startsWith('A')) && hData.rawData?.['T_在庫集計']) {
+                    if ((id.startsWith('P') || id.startsWith('A') || id.startsWith('E')) && hData.rawData?.['T_在庫集計']) {
                         syncShippingInventory_(hData.rawData['T_在庫集計']);
                     } else {
                         refreshInventoryUI(); // 在庫一覧も更新
@@ -5514,11 +5612,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 currentMasters['M_商品'] = convertRawToObjects(res.data['M_商品'] || []).filter(row => row['使用FLG'] == 1);
                 saveMastersToCache(currentMasters);
             }
-            if (masterKey === 'M_商品' && refreshLocations) {
-                if (refreshStock && Array.isArray(res.data['T_在庫集計'])) {
-                    currentMasters['T_在庫集計'] = convertRawToObjects(res.data['T_在庫集計']);
-                }
-                syncProductLocations_(data);
+            if (['M_商品','T_在庫集計'].includes(masterKey) && (refreshLocations || refreshStock)) {
+                qaSyncProductSettings_(res.data);
+                if (!isStocktakeMode) applyStockFilters();
+                updateNavBadges();
             }
 
             // ヘッダー生成
@@ -5602,7 +5699,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // 更新用キーの取得
             const keyCol = schema ? schema.key : keys[0];
-            const rowId = row[keyCol];
+            const useProductId = ['M_商品','T_在庫集計'].includes(activeMasterKey);
+            const rowId = useProductId ? {productId:row[keyCol]} : row[keyCol];
 
             const btnStatus = document.createElement('button');
             btnStatus.className = 'btn-edit-master';
@@ -5615,6 +5713,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             btnEdit.className = 'btn-edit-master';
             btnEdit.innerHTML = `<ion-icon name="create-outline"></ion-icon>`;
             btnEdit.onclick = () => showMasterEntryModal(activeMasterKey, keys, row);
+            if (useProductId && !isQaStockProductId_(row[keyCol])) {
+                btnStatus.disabled = true;
+                btnEdit.disabled = true;
+                btnEdit.title = '商品IDを確認してください';
+            }
 
             tdActions.classList.add('sticky-col');
             tdActions.appendChild(btnStatus);
@@ -5637,7 +5740,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
             if (res.status === 'success') {
                 showToast('マスタを更新しました');
-                openMasterEditor(masterKey, document.getElementById('settings-title').textContent); // 再読み込み
+                await openMasterEditor(masterKey, document.getElementById('settings-title').textContent, ['M_商品','T_在庫集計'].includes(masterKey));
             } else throw new Error(res.message);
         } catch (e) {
             showToast('更新失敗: ' + e.message, 'error');
@@ -5658,26 +5761,21 @@ document.addEventListener('DOMContentLoaded', async () => {
         }))];
     }
 
-    function syncProductLocations_(products) {
-        const locations = new Map(products.map(product => [product['品名'], product['保管場所'] || '']));
-        const existing = currentMasters['M_商品'] || [];
-        existing.forEach(product => {
-            if (locations.has(product['品名'])) product['保管場所'] = locations.get(product['品名']);
-        });
-        const names = new Set(existing.map(product => product['品名']));
-        currentMasters['M_商品'] = existing.concat(products.filter(product =>
-            !names.has(product['品名']) && (product['使用FLG'] == 1 || product['使用FLG'] === true)));
-        (currentMasters['T_在庫集計'] || []).forEach(row => {
-            if (locations.has(row['品名'])) row['保管場所'] = locations.get(row['品名']);
-        });
-        const raw = lastRawData['T_在庫集計'];
-        const locationColumn = raw?.[0]?.indexOf('保管場所') ?? -1;
-        const nameColumn = raw?.[0]?.indexOf('品名') ?? -1;
-        if (locationColumn >= 0 && nameColumn >= 0) raw.slice(1).forEach(row => {
-            if (locations.has(row[nameColumn])) row[locationColumn] = locations.get(row[nameColumn]);
-        });
+    function qaSyncProductSettings_(raw) {
+        for (const key of ['M_商品','T_在庫集計']) {
+            const headers = raw?.[key]?.[0];
+            if (!Array.isArray(headers) || !headers.some(header => String(header).trim() === '商品ID')) {
+                throw new Error('保存後のマスタと在庫集計を同期できませんでした。');
+            }
+        }
+        const products = convertRawToObjects(raw['M_商品']);
+        const activeProducts = products.filter(row => row['使用FLG'] == 1 || row['使用FLG'] === true);
+        activeProducts.sort((a,b) => (parseInt(a['表示順']) || 0) - (parseInt(b['表示順']) || 0));
+        currentMasters['M_商品'] = activeProducts;
+        currentMasters['T_在庫集計'] = convertRawToObjects(raw['T_在庫集計'])
+            .map(row => qaStockWithProductInfo_(row, products));
+        lastRawData['T_在庫集計'] = raw['T_在庫集計'];
         saveMastersToCache(currentMasters);
-        if (!isStocktakeMode) applyStockFilters();
     }
 
     function nextShippingFeeOrder_(rows) {
@@ -5707,6 +5805,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (schema) {
             targetKeys = keys.filter(k => {
                 const f = schema.fields.find(field => field.name === k);
+                if (masterKey === 'M_BOM' && !f) return false;
                 return f ? f.visible !== false : true;
             });
         }
@@ -5751,7 +5850,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     const refData = currentMasters[fieldConfig.refMaster] || [];
                     const filteredRef = fieldConfig.filter ? refData.filter(fieldConfig.filter) : refData;
                     options = filteredRef.map(r => fieldConfig.refKey ? r[fieldConfig.refKey] : (r['品名'] || r[Object.keys(r)[0]]));
-                    if (fieldConfig.refKey && value && !options.includes(value)) options.push(value);
+                    if ((fieldConfig.refKey || masterKey === 'M_BOM') && value && !options.includes(value)) options.push(value);
                 }
 
                 inputHtml = `
@@ -5800,6 +5899,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             fields.appendChild(group);
         });
 
+        const useBomKey = masterKey === 'M_BOM' && rowData && (true /* QA_BOM_MASTER_KEY */) &&
+            ('完成品商品ID' in rowData || '部材商品ID' in rowData);
+        const useProductId = rowData && ['M_商品','T_在庫集計'].includes(masterKey);
         form.onsubmit = async (e) => {
             e.preventDefault();
             const formData = new FormData(form);
@@ -5808,8 +5910,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
             // スキーマの定義に従って値を収集
             targetKeys.forEach(key => {
+                if (useBomKey && !['数量', '説明'].includes(key)) return;
                 const fieldConfig = schema ? schema.fields.find(f => f.name === key) : null;
-                if (fieldConfig?.auto && !rowData) return;
+                if ((useProductId && fieldConfig?.editable !== true) || (fieldConfig?.auto && !rowData)) return;
                 const type = fieldConfig ? fieldConfig.type : 'text';
                 let value = '';
 
@@ -5848,9 +5951,14 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (hasError) return;
 
             // 編集モードならキーを取得
-            const rowId = rowData ? rowData[schema ? schema.key : keys[0]] : null;
-            const isNew = !rowData;
-
+            let rowId = rowData ? rowData[schema ? schema.key : keys[0]] : null;
+            if (useProductId) rowId = {productId:rowId};
+            if (useBomKey) {
+                const productId = rowData['完成品商品ID'] ?? '';
+                const partId = rowData['部材商品ID'] ?? '';
+                rowId = productId === '' && partId === '' ?
+                    { productName: rowData['品名'], partName: rowData['部品'] } : { productId, partId };
+            }
             const btn = document.getElementById('master-edit-submit');
             const originalText = btn.textContent;
             btn.disabled = true;
@@ -5873,9 +5981,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
 
                 if (res.status === 'success') {
+                    if (useBomKey) qaFormBomRequest_ = null;
                     showToast('保存しました');
                     modal.classList.remove('active');
-                    await openMasterEditor(masterKey, document.getElementById('settings-title').textContent, masterKey === 'M_商品', isNew && masterKey === 'M_商品');
+                    await openMasterEditor(masterKey, document.getElementById('settings-title').textContent, ['M_商品','T_在庫集計'].includes(masterKey));
                 } else throw new Error(res.message);
             } catch (err) {
                 showToast('保存失敗: ' + err.message, 'error');
@@ -5892,7 +6001,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         const modal = document.getElementById('master-edit-modal'), fields = document.getElementById('master-edit-fields');
         const form = document.getElementById('master-edit-form'), submit = document.getElementById('master-edit-submit');
         const schema = MASTER_SCHEMAS['M_BOM'], products = currentMasters['M_商品'] || [];
-        const configured = new Set((currentMasters['M_BOM'] || []).map(row => row['品名']));
+        const useBomKey = true /* QA_BOM_MASTER_KEY */;
+        const existingRows = currentMasters['M_BOM'] || [];
+        const configured = new Set(existingRows.filter(row => !useBomKey || !row['完成品商品ID']).map(row => row['品名']));
+        const configuredIds = new Set(useBomKey ? existingRows.map(row => row['完成品商品ID']).filter(Boolean) : []);
+        for (const product of products) {
+            if (configuredIds.has(product['商品ID'])) configured.add(product['品名']);
+        }
         const names = key => [...new Set(products.filter(row => row['使用FLG'] == 1 && schema.fields.find(field => field.name === key).filter(row))
             .sort((a,b) => (Number(a['表示順']) || 0) - (Number(b['表示順']) || 0)).map(row => row['品名']))];
         const parents = names('品名').filter(name => !configured.has(name)), parts = names('部品');
@@ -5953,6 +6068,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             try {
                 const result = await fetchAPI('addBomMaster', { product:parent.select.value, components });
                 if (result.status !== 'success') throw new Error(result.message || 'BOMを保存できませんでした。');
+                if (useBomKey) qaFormBomRequest_ = null;
                 showToast('BOMを登録しました'); modal.classList.remove('active');
                 await openMasterEditor('M_BOM', document.getElementById('settings-title').textContent);
             } catch (failure) {
@@ -6286,23 +6402,70 @@ document.addEventListener('DOMContentLoaded', async () => {
             box.append(text, button); card.prepend(box);
         }
     }
-    function openShortage_(componentName) {
+    let qaFormBomRequest_ = null;
+    let qaFormBomRender_ = 0;
+
+    async function fetchQaFormBom_(name) {
+        const response = await fetchAPI('getQaManufacturingFormBom', { name });
+        if (response.status !== 'success') throw new Error(response.message || 'BOMを取得できません。');
+        return response.data;
+    }
+
+    function loadQaFormBom_(name) {
+        if (qaFormBomRequest_?.name !== name) {
+            const request = { name };
+            request.result = fetchQaFormBom_(name).catch(error => {
+                if (qaFormBomRequest_ === request) qaFormBomRequest_ = null;
+                throw error;
+            });
+            qaFormBomRequest_ = request;
+        }
+        return qaFormBomRequest_.result;
+    }
+
+    async function openShortage_(componentName) {
         if (shortageBusy_()) return showToast('登録処理が終わってから操作してください。', 'error');
         const item = document.getElementById('make-item').value;
         const qty = Number(document.getElementById('make-quantity').value);
-        const bom = (currentMasters['M_BOM'] || []).find(row => row['品名'] === item && row['部品'] === componentName);
-        const stock = (currentMasters['T_在庫集計'] || []).find(row => row['品名'] === componentName);
+        const useIds = true /* QA_MANUFACTURING_BOM_IDS */;
+        const selectedFormIsCurrent = () => document.getElementById('make-item').value === item &&
+            Number(document.getElementById('make-quantity').value) === qty && !shortageBusy_();
+        let bomRows;
+        try {
+            bomRows = useIds ? (await loadQaFormBom_(item)).rows :
+                (currentMasters['M_BOM'] || []).filter(row => row['品名'] === item);
+        } catch (error) {
+            showToast(error.message, 'error');
+            return;
+        }
+        if (useIds && !selectedFormIsCurrent()) return;
+        const bom = bomRows.find(row => row['部品'] === componentName);
+        const stock = readQaFormStock_(componentName, bom?.['部材商品ID']).row;
+        if (bom && !stock) {
+            updateBOMCheck(item, String(qty));
+            return showToast('部材の商品IDで在庫を確認できません。', 'error');
+        }
         const missing = Number(bom?.['数量']) * qty - (Number(stock?.['現在庫数']) || 0);
         if (!bom || !Number.isFinite(missing) || missing <= 0) {
             updateBOMCheck(item, String(qty));
             return showToast('不足状況が変わりました。表示を確認してください。');
         }
-        const product = (currentMasters['M_商品'] || []).find(row => row['品名'] === componentName);
+        const partId = useIds && bom['部材商品ID'];
+        const product = (currentMasters['M_商品'] || []).find(row => partId ? row['商品ID'] === partId : row['品名'] === componentName);
         const category = String(product?.['カテゴリ'] || '').trim();
         const target = ['商品', 'パーツ2'].includes(category) ? 'manufacturing' : ['パーツ', '単体商品'].includes(category) ? 'purchase' : null;
         if (!target) return showToast('この部材の補充先を判定できません。商品マスタを確認してください。', 'error');
-        if (target === 'manufacturing' && !(currentMasters['M_BOM'] || []).some(row => row['品名'] === componentName)) {
-            return showToast('この部材のBOMが未設定です。商品マスタ・BOMを確認してください。', 'error');
+        if (target === 'manufacturing') {
+            if (useIds) {
+                try {
+                    await fetchQaFormBom_(componentName);
+                } catch (error) {
+                    return showToast(error.message, 'error');
+                }
+                if (!selectedFormIsCurrent()) return;
+            } else if (!(currentMasters['M_BOM'] || []).some(row => row['品名'] === componentName)) {
+                return showToast('この部材のBOMが未設定です。商品マスタ・BOMを確認してください。', 'error');
+            }
         }
         const quantity = Math.ceil(missing);
         if (!Number.isSafeInteger(quantity) || quantity < 1) return showToast('不足数量を確認してください。', 'error');
@@ -6331,29 +6494,83 @@ document.addEventListener('DOMContentLoaded', async () => {
         shortageNotices_(); shortageForm_(target)?.scrollIntoView({ block: 'start' });
     }
 
-    function updateBOMCheck(itemName, targetQtyStr) {
+    function appendQaManufacturingBomComparison_(parent, name) {
+        const area = document.createElement('div');
+        const button = document.createElement('button');
+        const status = document.createElement('p');
+        button.type = 'button';
+        button.textContent = 'QA BOM照合';
+        status.setAttribute('role', 'status');
+        button.addEventListener('click', async () => {
+            if (button.disabled) return;
+            button.disabled = true;
+            status.textContent = 'BOM照合中…';
+            try {
+                const response = await fetchAPI('getQaManufacturingBomComparison', { name });
+                if (response.status !== 'success') throw new Error('BOM照合に失敗しました。');
+                const data = response.data;
+                status.textContent = (data.matches ? '品名参照と商品ID参照は一致' : '品名参照と商品ID参照に要確認') +
+                    '（品名 ' + data.nameRows + '行、ID ' + data.idRows + '行、旧形式 ' + data.fallbackRows + '行）' +
+                    '。BOM全体のID組み合わせ重複 ' + data.duplicatePairs + '組、ID記入不備 ' + data.incompleteRows + '行。' +
+                    (data.warning ? ' 選択品のID照合または数量に不備があります。' : '');
+            } catch (_) {
+                status.textContent = 'BOM照合に失敗しました。画面を確認して再試行してください。';
+            } finally {
+                button.disabled = false;
+            }
+        });
+        area.append(button, status);
+        parent.appendChild(area);
+    }
+
+    async function updateBOMCheck(itemName, targetQtyStr) {
         const container = document.getElementById('bom-check-container');
         const resultList = document.getElementById('bom-check-result');
         if (!container || !resultList) return;
 
+        const useIds = true /* QA_MANUFACTURING_BOM_IDS */;
+        const renderToken = ++qaFormBomRender_;
         const targetQty = parseFloat(targetQtyStr);
-        if (!itemName || isNaN(targetQty) || targetQty <= 0) {
+        if (!itemName || !Number.isFinite(targetQty) || targetQty <= 0) {
+            if (useIds && !itemName) qaFormBomRequest_ = null;
             container.style.display = 'none';
             resultList.innerHTML = '';
             return;
         }
 
-        // BOMデータの取得 (M_BOM)
-        const bomData = (currentMasters['M_BOM'] || []).filter(b => b['品名'] === itemName);
+        const compareInQa = false /* QA_BOM_COMPARISON */;
+        let bomData;
+        if (useIds) {
+            container.style.display = 'block';
+            resultList.textContent = 'BOMを確認中…';
+            try {
+                bomData = (await loadQaFormBom_(itemName)).rows;
+            } catch (error) {
+                if (renderToken === qaFormBomRender_) {
+                    resultList.textContent = error.message;
+                    const retry = document.createElement('button');
+                    retry.type = 'button';
+                    retry.textContent = 'BOMを再読み込み';
+                    retry.addEventListener('click', () => updateBOMCheck(itemName, targetQtyStr));
+                    resultList.appendChild(retry);
+                    if (compareInQa) appendQaManufacturingBomComparison_(resultList, itemName);
+                }
+                return;
+            }
+            if (renderToken !== qaFormBomRender_) return;
+        } else {
+            bomData = (currentMasters['M_BOM'] || []).filter(b => b['品名'] === itemName);
+        }
         if (bomData.length === 0) {
-            container.style.display = 'none';
+            container.style.display = compareInQa ? 'block' : 'none';
             resultList.innerHTML = '';
+            if (compareInQa) appendQaManufacturingBomComparison_(resultList, itemName);
             return;
         }
 
         container.style.display = 'block';
         resultList.innerHTML = '';
-        let allOk = true;
+        let allOk = true, unmatchedStock = false;
 
         bomData.forEach(bom => {
             const componentName = bom['部品'];
@@ -6361,8 +6578,17 @@ document.addEventListener('DOMContentLoaded', async () => {
             const totalNeeded = neededPerOne * targetQty;
 
             // 現在庫の取得 (T_在庫集計)
-            const stockItem = (currentMasters['T_在庫集計'] || []).find(s => s['品名'] === componentName);
-            const currentStock = stockItem ? parseFloat(stockItem['現在庫数']) || 0 : 0;
+            const stockItem = readQaFormStock_(componentName, bom['部材商品ID']).row;
+            if (!stockItem) {
+                allOk = false;
+                unmatchedStock = true;
+                const warning = document.createElement('div');
+                warning.className = 'bom-item-status';
+                warning.textContent = componentName + '：商品IDで在庫を確認できません。';
+                resultList.appendChild(warning);
+                return;
+            }
+            const currentStock = Number(stockItem['現在庫数']);
 
             const isOk = currentStock >= totalNeeded;
             if (!isOk) allOk = false;
@@ -6392,7 +6618,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         summary.innerHTML = allOk ?
             '<ion-icon name="checkmark-circle" style="vertical-align: middle; margin-right: 4px;"></ion-icon> 在庫はすべて足りています' :
             '<ion-icon name="warning-outline" style="vertical-align: middle; margin-right: 4px;"></ion-icon> 不足部材名をタップして補充できます';
+        if (unmatchedStock) summary.textContent = '在庫を照合できない部材があります。商品IDを確認してください。';
         resultList.appendChild(summary);
+        if (compareInQa) appendQaManufacturingBomComparison_(resultList, itemName);
     }
 
     function fxMoneyUnits_(value, decimals) {
@@ -6628,6 +6856,10 @@ document.addEventListener('DOMContentLoaded', async () => {
      * 現在の入力内容を買い物カゴに追加
      */
     window.addItemToBasket = function (type) {
+        if (qaBasketSubmission) {
+            showToast('送信済みの一括登録結果を先に確認してください。', 'error');
+            return;
+        }
         const prefix = type === 'purchase' ? 'buy' : 'exp';
         const data = {};
 
@@ -6730,6 +6962,10 @@ document.addEventListener('DOMContentLoaded', async () => {
      * カゴからアイテムを削除
      */
     window.removeFromBasket = function (index) {
+        if (qaBasketSubmission) {
+            showToast('送信済みの一括登録結果を先に確認してください。', 'error');
+            return;
+        }
         window.registrationBasket.splice(index, 1);
         renderBasket();
     };
@@ -6738,6 +6974,10 @@ document.addEventListener('DOMContentLoaded', async () => {
      * カゴを空にする
      */
     window.clearBasket = function () {
+        if (qaBasketSubmission) {
+            showToast('送信済みの一括登録結果を先に確認してください。', 'error');
+            return;
+        }
         if (!confirm("リストの内容をすべて破棄しますか？")) return;
         window.registrationBasket = [];
         renderBasket();
@@ -6746,9 +6986,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     /**
      * 一括登録を実行
      */
+    let qaBasketSubmission = null;
     window.submitBulkRegistration = async function () {
         if (window.registrationBasket.length === 0 || window.bulkRegistrationBusy) return;
 
+        const signature = JSON.stringify(window.registrationBasket);
+        if (qaBasketSubmission && qaBasketSubmission.signature !== signature) {
+            showToast('送信済みの一括登録結果を先に確認してください。', 'error');
+            return;
+        }
         const total = window.registrationBasket.reduce((sum, item) => sum + item.data.price, 0);
         if (!confirm(`${window.registrationBasket.length}件の明細（合計 ¥${total.toLocaleString()}）を一括登録しますか？`)) return;
 
@@ -6758,11 +7004,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         const includesExpense = window.registrationBasket.some(item => item.type === 'expense');
         submitButtons.forEach(button=>setButtonBusy_(button,true,'登録中…'));
         try {
+            if (!qaBasketSubmission) {
+                const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2,'0')).join('');
+                qaBasketSubmission = {signature,id};
+            }
             const result = await fetchAPI('registerBulk', {
-                transactions: window.registrationBasket,
+                requestId: qaBasketSubmission.id,
+                transactions: JSON.parse(signature),
                 scope: 'all'
             });
 
+            if (result.safeToEdit || result.status === 'success') qaBasketSubmission = null;
             if (result.status === 'success') {
                 showToast(count+'件を登録しました');
                 window.registrationBasket = [];
@@ -7059,7 +7311,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         el('message').textContent = '';
         el('close').focus();
         if (state.pending) {
-            el('method').appendChild(new Option(state.pending.shipping || '未指定', state.pending.shipping));
+            if (state.pending.shipping.trim()) el('method').appendChild(new Option(state.pending.shipping, state.pending.shipping));
             el('fee').value = state.pending.fee;
             el('message').textContent = '送信済みの変更を確認してください。変更番号：' + state.pending.requestId;
             renderShippingChange_(); return;
@@ -7075,8 +7327,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (response.status !== 'success') throw Error(response.message || '販売情報を取得できませんでした。');
             state.record = response.data.record; state.options = response.data.options;
             const old = state.record['発送方法'] || '';
-            const names = [...new Set(['', old, ...state.options.map(option => option.shipping)])];
-            el('method').replaceChildren(...names.map(name => new Option(name || '未指定（発送資材なし）', name)));
+            const names = [...new Set([old, ...state.options.map(option => option.shipping)].filter(name => typeof name === 'string' && name.trim()))];
+            el('method').replaceChildren(...names.map(name => new Option(name, name)));
             el('method').value = old; el('fee').value = state.record['送料'] ?? 0;
             el('fee').dataset.feeAuto = el('fee').value; el('fee').dataset.feeManual = 'false';
             el('current').textContent = '販売ID：' + state.id + ' ／ 現在：' + (old || '未指定') + ' ／ 送料：' + historyMoney_(state.record['送料']);
@@ -7090,6 +7342,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const state = shippingChangeState;
         if (state.busy || state.pending || !state.record || state.done) return;
         const el = key => document.getElementById('shipping-change-' + key);
+        if (!el('method').value.trim()) { el('message').textContent = '発送方法を選択してください。'; return; }
         const sequence = ++state.sequence;
         state.busy = true; state.preview = null;
         el('preview-content').hidden = true; el('message').textContent = '在庫と変更内容を確認中...'; renderShippingChange_();
@@ -7113,13 +7366,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function syncShippingInventory_(raw) {
         if (!Array.isArray(raw) || !Array.isArray(raw[0])) throw Error('最新の在庫集計を取得できませんでした。');
-        const previous = new Map((currentMasters['T_在庫集計'] || []).map(row => [row['品名'], row]));
-        const products = new Map((currentMasters['M_商品'] || []).map(row => [row['品名'], row]));
+        const previous = currentMasters['T_在庫集計'] || [];
+        const products = currentMasters['M_商品'] || [];
         currentMasters['T_在庫集計'] = convertRawToObjects(raw).map(row => {
-            const merged = { ...previous.get(row['品名']), ...row };
-            const product = products.get(row['品名']);
-            if (product) for (const key of ['商品ID', '保管場所', 'QR/バーコード']) merged[key] = product[key] || merged[key] || '';
-            return merged;
+            const id = row['商品ID'];
+            const original = isQaStockProductId_(id) ? uniqueQaStockMatch_(previous, '商品ID', id) : undefined;
+            return qaStockWithProductInfo_({ ...original, ...row }, products);
         });
         saveMastersToCache(currentMasters);
         // 保存中に棚卸へ移動していても、入力中のカードを作り直さない。
@@ -7751,6 +8003,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const field = (label, value) => '<div><dt>' + escapeHtml(label) + '</dt><dd>' + escapeHtml(value === '' || value == null ? '未記録' : String(value)) + '</dd></div>';
             let html = '<h3>' + escapeHtml(row['品名'] || row['摘要'] || '') + '</h3><p>閲覧専用</p><dl class="transaction-detail-fields">';
             html += field('ID', id) + field('ステータス', row['ステータス']) + field('数量', row['数量']);
+            if (type === 'expense') html += field('在庫管理', row['管理対象'] == 1 ? '在庫対象' : '対象外');
             for (const date of info.dates) html += field(date.label, date.value || '未記録');
             for (const text of historySummary_(type, row)) {
                 const split = text.indexOf('：'); html += field(text.slice(0, split), text.slice(split + 1));
@@ -7783,7 +8036,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 html += data.materials.length ? '<div class="detail-table-wrap"><table><thead><tr><th>部材・区分</th><th>数量</th><th>単価</th><th>元ロット</th></tr></thead><tbody>' + data.materials.map(material => '<tr><td>' + escapeHtml(material['品名']) + '<br>' + escapeHtml(material['区分']) + '</td><td>' + escapeHtml(String(material['数量'])) + '</td><td>' + escapeHtml(historyMoney_(material['単価'])) + '</td><td>' + escapeHtml(material['引当元管理ID'] || '未記録') + '</td></tr>').join('') + '</tbody></table></div>' : '<p>引当記録が見つかりません。未使用と断定するものではありません。</p>';
                 if(data.manufacturing)html+='<h3>部材追加・返却の理由</h3>'+data.materials.filter(r=>r['備考']).map(r=>'<p>'+escapeHtml(formatDate(r['入出庫日'],'short'))+' '+escapeHtml(r['品名'])+' '+escapeHtml(String(r['数量']))+'個：'+escapeHtml(String(r['備考']).replace(/^MF_RETURN:[^\n]*\n/,''))+'</p>').join('');
                 html += '<h3>現在のBOM（当時の構成を保証しません）</h3>';
-                html += data.bom.length ? '<ul>' + data.bom.map(part => '<li>' + escapeHtml(part['部品']) + '：製品1個あたり ' + escapeHtml(String(part['数量'])) + '個</li>').join('') + '</ul>' : '<p>現在のBOMに登録がありません。</p>';
+                html += data.bom.length ? '<ul>' + data.bom.map(part => '<li>' + escapeHtml(part['部品']) + '：製品1個あたり ' + escapeHtml(String(part['数量'])) + '個</li>').join('') + '</ul>' : '';
+                if (data.bomIdWarning) html += '<p>商品IDを照合できない構成は表示を省略しています。</p>';
+                else if (!data.bom.length) html += '<p>現在のBOMに登録がありません。</p>';
             }
             content.innerHTML = html;
             document.getElementById('purchase-correction-open')?.addEventListener('click', () => openPurchaseCorrection_(String(id)));
@@ -7812,39 +8067,48 @@ document.addEventListener('DOMContentLoaded', async () => {
         document.getElementById('transaction-detail-modal')?.addEventListener('click', event => {
             if (event.target.id === 'transaction-detail-modal') closeTransactionDetail_();
         });
-        document.addEventListener('keydown', event => {
-            if (event.key === 'Escape' && document.getElementById('transaction-detail-modal')?.classList.contains('active')) closeTransactionDetail_();
-        });
         const salesBtn = document.getElementById('menu-sales-analysis-btn');
         const historyBtn = document.getElementById('menu-history-search-btn');
         const salesModal = document.getElementById('sales-analysis-modal');
         const historyModal = document.getElementById('history-search-modal');
+        const salesCloseBtn = document.getElementById('sales-analysis-close-btn');
+        const historyCloseBtn = document.getElementById('history-search-close-btn');
+        let historyOpenedFromMenu = false;
+
+        function closeHistorySearch() {
+            historyModal.classList.remove('active');
+            if (historyOpenedFromMenu) document.getElementById('menu-open-btn')?.focus({ preventScroll: true });
+            historyOpenedFromMenu = false;
+        }
+
+        document.addEventListener('keydown', event => {
+            if (event.key !== 'Escape') return;
+            if (document.getElementById('transaction-detail-modal')?.classList.contains('active')) {
+                closeTransactionDetail_();
+            } else if (historyModal?.classList.contains('active')) {
+                event.preventDefault();
+                closeHistorySearch();
+            }
+        });
 
         if (salesBtn && salesModal) {
             salesBtn.addEventListener('click', () => {
-                const sideMenu = document.getElementById('side-menu');
-                const menuOverlay = document.getElementById('menu-overlay');
-                if (sideMenu) sideMenu.classList.remove('open');
-                if (menuOverlay) menuOverlay.classList.remove('visible');
                 salesModal.classList.add('active');
+                setSideMenuOpen_(false, salesCloseBtn);
                 renderSalesAnalysis();
             });
         }
         if (historyBtn && historyModal) {
             historyBtn.addEventListener('click', () => {
-                const sideMenu = document.getElementById('side-menu');
-                const menuOverlay = document.getElementById('menu-overlay');
-                if (sideMenu) sideMenu.classList.remove('open');
-                if (menuOverlay) menuOverlay.classList.remove('visible');
+                historyOpenedFromMenu = true;
                 historyModal.classList.add('active');
+                setSideMenuOpen_(false, historyCloseBtn);
             });
         }
 
-        const salesCloseBtn = document.getElementById('sales-analysis-close-btn');
         if (salesCloseBtn && salesModal) salesCloseBtn.addEventListener('click', () => salesModal.classList.remove('active'));
 
-        const historyCloseBtn = document.getElementById('history-search-close-btn');
-        if (historyCloseBtn && historyModal) historyCloseBtn.addEventListener('click', () => historyModal.classList.remove('active'));
+        if (historyCloseBtn && historyModal) historyCloseBtn.addEventListener('click', closeHistorySearch);
 
         const salesPeriodSelect = document.getElementById('sales-analysis-period-select');
         if (salesPeriodSelect) {
@@ -7867,7 +8131,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         
         window.addEventListener('click', (event) => {
             if (salesModal && event.target === salesModal) salesModal.classList.remove('active');
-            if (historyModal && event.target === historyModal) historyModal.classList.remove('active');
+            if (historyModal && event.target === historyModal) closeHistorySearch();
         });
     }
 

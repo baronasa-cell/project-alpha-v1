@@ -4996,3 +4996,29 @@ th.sticky-col {
 #manufacturing-modal .mf-unused span { min-width: 0; }
 #manufacturing-modal .mf-label, #manufacturing-modal .mf-return-label { margin-top: 14px; }
 #manufacturing-modal #mf-preview, #manufacturing-modal .mf-preview-text { white-space: pre-wrap; font: inherit; margin-top: 12px; }
+
+
+/* PROP-080 連絡事項 */
+#home-notices[hidden], #notice-manager [hidden] { display:none !important; }
+#home-notices { margin: 12px 0 16px; }
+#home-notices h2, #notice-manager h2 { font-size:1.05rem; color:var(--dark-green); margin:0; }
+.notice-card { --ink:#164e89; --paper:#edf6ff; background:var(--paper); border-left:4px solid var(--ink); border-radius:10px; padding:12px 14px; margin-top:9px; color:var(--text-main); overflow-wrap:anywhere; text-align:left; }
+.notice-card[data-level="1"] { --ink:#9f2525; --paper:#fff0ef; }
+.notice-card[data-level="2"] { --ink:#874100; --paper:#fff5df; }
+.notice-card h3 { color:var(--ink); font-size:1rem; margin:0 0 4px; }
+.notice-card small { color:var(--ink); }
+.notice-card p { white-space:pre-wrap; line-height:1.55; margin:6px 0 0; }
+#notice-manager { margin:auto; width:min(550px,94vw); max-height:88dvh; overflow:auto; border:0; padding:18px; border-radius:16px; color:var(--text-main); background:white; overscroll-behavior:contain; }
+#notice-manager::backdrop { background:rgba(15,35,25,.45); }
+#notice-manager header, .notice-actions, .notice-dates { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+#notice-manager header { position:static; height:auto; background:none; box-shadow:none; padding:0; }
+#notice-manager :is(input:not([type=checkbox]),select,textarea,button) { border:1px solid #b8cfc1; border-radius:9px; color:inherit; background:#fff; font:inherit; padding:9px; min-height:42px; max-width:100%; }
+#notice-manager button { cursor:pointer; }
+#notice-manager :is(#notice-save,#notice-new) { background:var(--dark-green); color:white; }
+#notice-manager button:disabled { opacity:.55; }
+#notice-manager label { display:grid; gap:5px; margin:12px 0; min-width:0; font-size:.93rem; }
+#notice-manager label.notice-enabled { display:flex; align-items:center; }
+#notice-form :is(input:not([type=checkbox]),textarea,select) { width:100%; min-width:0; font-size:16px; }
+.notice-dates label { flex:1 1 165px; }
+.notice-actions, #notice-list, #notice-message:not(:empty) { margin-top:12px; }
+#notice-message { color:#992222; }

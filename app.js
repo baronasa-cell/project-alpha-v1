@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.26.1'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.26.2'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -187,12 +187,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     const shortageTrail_ = [];
     let displayRequestSequence_ = 0, displayAcceptedSequence_ = 0;
     let displayCacheQueued_ = false, displayCacheWarning_ = false;
+    let notices;
 
     try {
         // ---- 1. Event Listener Registrations (Essential UI) ----
         setupNavigation();
         setupToggleLogics();
         setupSettingsListeners();
+        if (document.getElementById('notice-manager')) notices = createNoticePanel_();
         setupAnalysisAndSearchListeners();
         setupHistoryFilters();
         setupHistoryBulkStatus();
@@ -345,6 +347,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
                 displayAcceptedSequence_ = requestSequence;
                 updateVersionDisplay_(response.data.version);
+                notices?.init(response.data.notices);
                 // マスタの処理（二次元配列をオブジェクトに変換）
                 const masters = {};
                 for (const key in response.data.masters) {
@@ -1225,6 +1228,7 @@ document.addEventListener('DOMContentLoaded', async () => {
      * 認証エラー時の処理
      */
     function clearLoginSession() {
+        notices?.reset();
         invalidateHistorySearch_();
         currentAuthKey = '';
         sessionToken = '';
@@ -1378,6 +1382,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
                 // 帳簿タブがアクティブになった際のレンダリング
                 if (targetId === 'ledger') {
+                    notices?.refresh();
                     renderLedger();
                 }
 
@@ -1537,6 +1542,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (inventoryAlerts) {
                     inventoryAlerts.style.display = (view === 'dashboard') ? 'block' : 'none';
                 }
+                notices?.render();
                 renderLedger(); // 切り替え時に再描画
             });
         });
@@ -5482,6 +5488,155 @@ document.addEventListener('DOMContentLoaded', async () => {
     /**
      * ---- 設定モーダル・マスタ管理ロジック ----
      */
+    // PROP-080 連絡事項。キャッシュ済みの取引データとは独立して更新する。
+    function createNoticePanel_() {
+        const el = id => document.getElementById(id);
+        const home = el('home-notices'), dialog = el('notice-manager'), form = el('notice-form');
+        const browser = el('notice-browser'), filter = el('notice-filter'), message = el('notice-message');
+        const day = () => new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Tokyo'}).format(new Date());
+        let all = [], active = [], editing = null, busy = false, seq = 0, timer, ready = false;
+        const group = item => ['終了','停止'].includes(item.state) ? '終了・停止' : item.state;
+        function node(tag, text, cls) {
+            const n = document.createElement(tag);
+            if (cls) n.className = cls;
+            n.textContent = text;
+            return n;
+        }
+        function card(item, manage) {
+            const box = node('article', '', 'notice-card');
+            box.dataset.level = item.priority;
+            const label = ['','重要','注意','お知らせ'][item.priority];
+            const dates = item.start || item.end ? (item.start || '') + ' ～ ' + (item.end || '') : '常時';
+            box.append(node('h3', '【' + label + '】' + item.title),
+                node('small', (manage ? item.state + '　' : '') + dates), node('p', item.body));
+            if (manage) {
+                const actions = node('div','','notice-actions');
+                const edit = node('button','編集'), toggle = node('button',item.enabled ? '停止' : '再開');
+                edit.onclick = () => editItem(item);
+                toggle.onclick = () => save({...item,enabled:item.enabled ? 0 : 1});
+                actions.append(edit,toggle);
+                box.append(actions);
+            }
+            return box;
+        }
+        function render() {
+            const today = day();
+            const visible = active.filter(v => (!v.start || today >= v.start) && (!v.end || today <= v.end));
+            home.hidden = !visible.length || !document.querySelector('#tab-ledger .switcher-item.active[data-view="dashboard"]');
+            home.replaceChildren();
+            if (!home.hidden) home.append(node('h2','連絡事項'), ...visible.map(v => card(v,false)));
+        }
+        function list() {
+            const items = all.filter(v => group(v) === filter.value);
+            el('notice-list').replaceChildren(...items.map(v => card(v,true)));
+            if (!items.length) el('notice-list').textContent = '該当する連絡事項はありません。';
+        }
+        function accept(items) {
+            ready = true;
+            active = Array.isArray(items) ? items.filter(v => v.state === '表示中') : [];
+            render();
+            clearTimeout(timer);
+            const midnight = Date.parse(day() + 'T00:00:00+09:00') + 86400000;
+            timer = setTimeout(refresh, Math.max(1000,midnight - Date.now() + 100));
+        }
+        async function refresh() {
+            if (!ready || busy) return;
+            render();
+            const token = ++seq;
+            try {
+                const res = await fetchAPI('getNotices');
+                if (token === seq && res.status === 'success') accept(res.data);
+            } catch (_) { /* 連絡の通信失敗時にも既存業務を継続 */ }
+        }
+        function editItem(v) {
+            if (busy) return;
+            editing = v;
+            message.textContent = '';
+            browser.hidden = true;
+            form.hidden = false;
+            const f = form.elements;
+            f.titleText.value = v.title;
+            f.bodyText.value = v.body;
+            f.priority.value = v.priority;
+            f.start.value = v.start;
+            f.end.value = v.end;
+            f.enabled.checked = !!v.enabled;
+            f.titleText.focus();
+        }
+        function showList() {
+            form.hidden = true;
+            browser.hidden = false;
+            message.textContent = '';
+            list();
+        }
+        function setBusy(value) {
+            busy = value;
+            dialog.querySelectorAll('button,input,select,textarea').forEach(n => n.disabled = value);
+        }
+        async function request(item) {
+            if (busy) return;
+            setBusy(true);
+            const token = ++seq;
+            message.textContent = item ? '保存中…' : '読み込み中…';
+            try {
+                const res = await fetchAPI(item ? 'saveNotice' : 'getNoticeManagement',item ? {notice:item} : {});
+                if (token !== seq) return;
+                if (res.status !== 'success') throw Error(res.message || '連絡事項を確認してください。');
+                all = res.data;
+                accept(all);
+                if (item) filter.value = group(all.find(v => v.id === res.id));
+                showList();
+            } catch (e) {
+                if (token === seq) message.textContent = e.message || '通信に失敗しました。開き直して確認してください。';
+            } finally {
+                if (token === seq) setBusy(false);
+            }
+        }
+        function save(item) { return request(item); }
+        el('notice-close').onclick = () => dialog.close();
+        dialog.oncancel = event => { if (busy) event.preventDefault(); };
+        el('notice-new').onclick = () => editItem({id:'',title:'',body:'',start:'',end:'',priority:3,enabled:1});
+        el('notice-back').onclick = showList;
+        filter.onchange = list;
+        form.onsubmit = event => {
+            event.preventDefault();
+            const f = form.elements;
+            const start = f.start.value, end = f.end.value;
+            if (start && end && end < start) {
+                message.textContent = '終了日は開始日以降にしてください。';
+                return;
+            }
+            save({id:editing.id,revision:editing.revision,title:f.titleText.value.trim(),body:f.bodyText.value.trim(),
+                priority:Number(f.priority.value),start,end,enabled:Number(f.enabled.checked)});
+        };
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+        return {
+            open() {
+                if (busy) return;
+                filter.value = '表示中';
+                all = [];
+                showList();
+                dialog.showModal();
+                request();
+            },
+            init(items) { if (!busy) { ++seq; accept(items); } },
+            render, refresh,
+            reset() {
+                ++seq;
+                clearTimeout(timer);
+                ready = false;
+                active = all = [];
+                editing = null;
+                setBusy(false);
+                form.reset();
+                dialog.close();
+                el('notice-list').replaceChildren();
+                home.replaceChildren();
+                home.hidden = true;
+            }
+        };
+    }
+
     function setupSettingsListeners() {
         const modal = document.getElementById('settings-modal');
         const settingsBtn = document.getElementById('settings-btn');
@@ -5535,6 +5690,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         const masterConfig = {
+            'M_連絡事項': { title: '連絡事項管理', icon: 'megaphone-outline', type: 'system' },
             'M_商品': { title: '商品・パーツ', icon: 'cube-outline', type: 'master' },
             'M_仕入先': { title: '仕入先・購入先', icon: 'business-outline', type: 'master' },
             'M_売先': { title: '販売先(顧客)', icon: 'people-outline', type: 'master' },
@@ -5561,7 +5717,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 <ion-icon name="${conf.icon}"></ion-icon>
                 <span>${conf.title}</span>
             `;
-            card.addEventListener('click', () => openMasterEditor(mkey, conf.title));
+            card.addEventListener('click', () => mkey === 'M_連絡事項' ? notices?.open() : openMasterEditor(mkey, conf.title));
             container.appendChild(card);
         });
     }

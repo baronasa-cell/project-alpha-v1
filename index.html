@@ -97,6 +97,8 @@
                     <button class="switcher-item" data-view="details">月次明細</button>
                 </div>
 
+                <section id="home-notices" aria-label="連絡事項" aria-live="polite" hidden></section>
+
                 <!-- 在庫アラートセクション (常に上部に表示) -->
                 <div class="card glass-card alert-section">
                     <div id="inventory-alerts-container">
@@ -1296,6 +1298,31 @@
     <button id="scroll-to-top-btn" class="scroll-to-top-btn" title="先頭へ戻る">
         <ion-icon name="arrow-up-outline"></ion-icon>
     </button>
+    <dialog id="notice-manager" aria-labelledby="notice-heading">
+        <header><h2 id="notice-heading">連絡事項管理</h2><button type="button" id="notice-close">閉じる</button></header>
+        <section id="notice-browser">
+            <div class="notice-actions">
+                <select id="notice-filter" aria-label="表示区分">
+                    <option>表示中</option><option value="予定">表示予定</option><option>終了・停止</option>
+                </select>
+                <button type="button" id="notice-new">＋ 新規登録</button>
+            </div>
+            <div id="notice-list"></div>
+        </section>
+        <form id="notice-form" hidden>
+            <label>タイトル<input name="titleText" maxlength="50" required></label>
+            <label>本文<textarea name="bodyText" rows="5" maxlength="500" required></textarea></label>
+            <label>重要度<select name="priority"><option value="1">重要</option><option value="2">注意</option><option value="3">お知らせ</option></select></label>
+            <div class="notice-dates">
+                <label>表示開始日<input type="date" name="start"></label>
+                <label>表示終了日<input type="date" name="end"></label>
+            </div>
+            <small>日本時間で終了日まで表示します。空欄の日付には制限がありません。</small>
+            <label class="notice-enabled"><input type="checkbox" name="enabled">有効</label>
+            <div class="notice-actions"><button type="button" id="notice-back">戻る</button><button type="submit" id="notice-save">保存</button></div>
+        </form>
+        <p id="notice-message" role="alert"></p>
+    </dialog>
     <script src="app.js"></script>
 </body>
 </html>

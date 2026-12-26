@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.26.2'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.27.1'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -2081,6 +2081,22 @@ document.addEventListener('DOMContentLoaded', async () => {
      */
     function renderQuickSearchList(options) {
         const container = document.getElementById('quick-search-list');
+        if (window.currentQuickSearchInputId === 'exp-item') {
+            // 手入力由来の文字をHTMLやイベント属性に展開しない。
+            container.replaceChildren();
+            for (const name of options) {
+                const row = document.createElement('div');
+                row.className = 'quick-search-item';
+                const label = document.createElement('span');
+                label.textContent = name;
+                const arrow = document.createElement('ion-icon');
+                arrow.setAttribute('name', 'chevron-forward-outline');
+                row.append(label, arrow);
+                row.onclick = () => window.selectQuickSearchItem(name);
+                container.appendChild(row);
+            }
+            return;
+        }
         container.innerHTML = options.map(opt => `
             <div class="quick-search-item" onclick="selectQuickSearchItem('${opt.replace(/'/g, "\\'")}')">
                 <span>${opt}</span>
@@ -2231,8 +2247,45 @@ document.addEventListener('DOMContentLoaded', async () => {
         toggleBtn(); // 初回表示判定
     }
 
+    // 経費品名は在庫を持たない。商品マスタの候補を先に並べ、同一品名だけをまとめる。
+    function expenseItemNames_(masters, stock) {
+        const names = new Set();
+        const add = row => {
+            const name = row['品名'];
+            if ((row['使用FLG'] == 1 || row['使用FLG'] === true) && typeof name === 'string' && name.trim()) names.add(name);
+        };
+        for (const row of masters['M_商品'] || []) {
+            if (String(row['カテゴリ'] || '').trim() === '経費') add(row);
+        }
+        if (!stock) for (const row of masters['M_経費品名'] || []) add(row);
+        return [...names];
+    }
+
+    function refreshExpenseItemNames_() {
+        const field = document.getElementById('exp-item');
+        if (!field || !field.hasAttribute('list')) return;
+        const stock = document.getElementById('exp-is-stock')?.checked;
+        populateElement(field, 'suggest', expenseItemNames_(currentMasters, stock));
+    }
+
+    function confirmNewExpenseProducts_(lines) {
+        const products = new Set((currentMasters['M_商品'] || []).map(row => row['品名']));
+        const additions = new Set();
+        for (const line of lines) {
+            const name = String(line.item || '').trim();
+            if (line.isStock == 1 && name && !products.has(name)) additions.add(name);
+        }
+        if (!additions.size) return true;
+        return confirm('次の品名は商品一覧にありません。\n' +
+            [...additions].map(name => '・' + name).join('\n') +
+            '\n\n未登録の場合は新しい在庫管理商品として登録します。続けますか？\n在庫管理が不要な場合はキャンセルしてチェックを外してください。');
+    }
+
     function setupAutocompleteListeners() {
         const expItem = document.getElementById('exp-item');
+        const stock = document.getElementById('exp-is-stock');
+        if (stock) stock.addEventListener('change', refreshExpenseItemNames_);
+        refreshExpenseItemNames_();
         if (expItem && !expItem.dataset.acBound) {
             expItem.dataset.acBound = "true";
             expItem.addEventListener('input', (e) => {
@@ -2630,6 +2683,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     }
                     const confirmation = confirmTransaction_(conf.sheet, 'new', payload);
                     if (confirmation === false || (confirmation !== true && !await confirmation)) return;
+                    if (conf.sheet === 'T_経費' && !confirmNewExpenseProducts_([payload])) return;
                     await handleSubmission(btn, conf.sheet, payload);
                     } finally {
                         transactionSubmissionLocks_.delete(conf.sheet);
@@ -5388,7 +5442,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                     setElementValue('exp-quantity', latest['数量']);
                     setElementValue('exp-payment', latest['支払方法']);
                     const manageFlag = document.getElementById('exp-is-stock');
-                    if (manageFlag) manageFlag.checked = (latest['管理対象'] == 1);
+                    if (manageFlag) {
+                        manageFlag.checked = (latest['管理対象'] == 1);
+                        refreshExpenseItemNames_();
+                    }
                 }
             }
         } else if (tabId === 'manufacturing') {
@@ -6871,14 +6928,18 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         }
         function renderLines() {
-            el('lines').innerHTML = state.group.lines.map((line, index) => {
+            const expenseOptions = stock => expenseItemNames_(currentMasters, stock)
+                .map(name => '<option value="' + escapeHtml(name) + '"></option>').join('');
+            const expenseLists = '<datalist id="fx-exp-names">' + expenseOptions(false) + '</datalist>' +
+                '<datalist id="fx-stock-names">' + expenseOptions(true) + '</datalist>';
+            el('lines').innerHTML = expenseLists + state.group.lines.map((line, index) => {
                 const purchase = line.type === 'purchase';
                 return `<section class="fx-line" data-index="${index}">
                     <h3 class="fx-section-title">商品${index + 1}</h3>
                     <div class="fx-grid">
                         ${selectField('type', '登録先', line.type, ['purchase', 'expense']).replace('>purchase<', '>仕入<').replace('>expense<', '>経費<')}
                         ${selectField('status', 'ステータス', line.status, optionsFrom(purchase ? 'buy-status-entry' : 'exp-status-entry'))}
-                        ${inputField('item', '品名', line.item, 'list="fx-item-list" maxlength="200"')}
+                        ${inputField('item', '品名', line.item, 'list="' + (purchase ? 'fx-item-list' : line.isStock ? 'fx-stock-names' : 'fx-exp-names') + '" maxlength="200"')}
                         ${inputField('quantity', '数量', line.quantity, 'inputmode="numeric"')}
                         ${inputField('usd', '商品合計（USD）', line.usd, 'inputmode="decimal"')}
                         ${inputField('yen', '円合計の修正（空欄は自動計算）', line.yen, 'inputmode="numeric"')}
@@ -6931,6 +6992,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         previewSignature = signature;
                         return;
                     }
+                    if (!confirmNewExpenseProducts_(state.group.lines.filter(line => line.type === 'expense'))) return;
                     if (!state.group.id) state.group.id = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('');
                     state.locked = true;
                 }
@@ -6987,6 +7049,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (card && event.target.dataset.field) {
                 const line = state.group.lines[Number(card.dataset.index)];
                 line[event.target.dataset.field] = event.target.type === 'checkbox' ? (event.target.checked ? 1 : 0) : event.target.value;
+                if (event.target.dataset.field === 'isStock') {
+                    card.querySelector('[data-field="item"]').setAttribute('list', line.isStock ? 'fx-stock-names' : 'fx-exp-names');
+                }
                 if (event.target.dataset.field === 'type') {
                     line.status = optionsFrom(line.type === 'purchase' ? 'buy-status-entry' : 'exp-status-entry')[0] || '';
                     renderLines();
@@ -7035,7 +7100,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             data.status = document.getElementById('exp-status-entry').value;
             data.account = document.getElementById('exp-account').value;
             data.vendor = document.getElementById('exp-vendor').value;
-            data.item = document.getElementById('exp-item').value;
+            data.item = document.getElementById('exp-item').value.trim();
             data.price = parseFloat(document.getElementById('exp-price').value) || 0;
             data.quantity = parseFloat(document.getElementById('exp-quantity').value) || 0;
             data.payment = document.getElementById('exp-payment').value;
@@ -7154,6 +7219,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         const total = window.registrationBasket.reduce((sum, item) => sum + item.data.price, 0);
         if (!confirm(`${window.registrationBasket.length}件の明細（合計 ¥${total.toLocaleString()}）を一括登録しますか？`)) return;
 
+        if (!qaBasketSubmission && !confirmNewExpenseProducts_(
+            window.registrationBasket.filter(tx => tx.type === 'expense').map(tx => tx.data))) return;
         window.bulkRegistrationBusy = true;
         const submitButtons = [...document.querySelectorAll('.bulk-submit-btn')];
         const count = window.registrationBasket.length;

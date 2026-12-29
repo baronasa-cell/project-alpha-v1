@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.27.1'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2026.12.29.2'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -3821,6 +3821,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         renderChunk();
     }
 
+    function isFinalizedStatus_(tab, status) {
+        const finalized = {
+            purchase: ['入庫済み', '入庫済', '完了', 'キャンセル', '返品完了', '返金済み'],
+            expense: ['完了', 'キャンセル', '返品完了'],
+            manufacturing: ['完了', 'キャンセル'],
+            sales: ['完了', 'キャンセル']
+        };
+        return Boolean(finalized[tab]?.includes(String(status || '').trim()));
+    }
+
     /**
      * 履歴カード単体要素の生成
      */
@@ -3831,6 +3841,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         const idKey = Object.keys(item).find(k => k.endsWith('ID')) || 'ID';
         const id = item[idKey];
+        const isFinalized = isFinalizedStatus_(tab, item['ステータス']);
         const itemName = item['品名'] || item['完成品名'] || '';
         const price = item['合計金額'] || item['価格'] || item['販売価格'] || item['小計'] || item['売上'] || 0;
         const formattedPrice = typeof price === 'number' ? price.toLocaleString() : price;
@@ -3895,6 +3906,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         </button>
                     ` : ''}
                     <button class="update-mini-btn" data-id="${escapeHtml(id)}" data-tab="${tab}" data-item="${escapeHtml(itemName)}"
+                        data-finalized="${isFinalized ? 'true' : 'false'}"
                         data-category="${escapeHtml(item['区分'] || '')}" data-account="${escapeHtml(item['仕訳'] || '')}"
                         data-current-status="${escapeHtml(item['ステータス'] || '')}"
                         data-quantity="${escapeHtml(item['数量'] || item['製造数量'] || 0)}"
@@ -3904,7 +3916,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         data-buyer="${escapeHtml(item['売先'] || '')}"
                         data-shipping="${escapeHtml(item['発送方法'] || '')}"
                         data-is-personal="${(item['管理対象外'] == 1 || item['管理区分'] == 1) ? 'true' : 'false'}"
-                        title="変更を保存">
+                        title="${isFinalized ? '補足情報を保存' : '変更を保存'}">
                         <span>保存</span>
                         <ion-icon name="save-outline"></ion-icon>
                     </button>
@@ -3926,14 +3938,14 @@ document.addEventListener('DOMContentLoaded', async () => {
                     ${isPending ? '<span class="badge badge-pending" style="margin-left:8px; font-size:10px;">情報未確定</span>' : ''}
                 </div>
                 <div class="history-inputs-grid">
-                    ${createInputHtml('仕入日', '仕入日', item['仕入日'] || item['発注日'], 'buy-date', 'date', false)}
-                    ${createInputHtml('入庫日', '入庫日', item['入庫日'], 'buy-date', 'date', false)}
+                    ${createInputHtml('仕入日', '仕入日', item['仕入日'] || item['発注日'], 'buy-date', 'date', isFinalized)}
+                    ${createInputHtml('入庫日', '入庫日', item['入庫日'], 'buy-date', 'date', isFinalized)}
                     <div class="purchase-amounts">
-                    ${createInputHtml('価格', '価格', item['価格'], 'buy-price', 'number', !isPlanned)}
-                    ${createInputHtml('数量', '数量', item['数量'], 'buy-quantity', 'number', !isPlanned)}
+                    ${createInputHtml('価格', '価格', item['価格'], 'buy-price', 'number', !isPlanned || isFinalized)}
+                    ${createInputHtml('数量', '数量', item['数量'], 'buy-quantity', 'number', !isPlanned || isFinalized)}
                     ${createInputHtml('単価', '単価', item['単価'], '', 'number', true)}
                     </div>
-                    ${!isPlanned && !['入庫済み','入庫済','完了','キャンセル','返品完了','返金済み'].includes(item['ステータス']) ? `
+                    ${!isPlanned && !isFinalized ? `
                     <details class="purchase-refund" data-quantity="${escapeHtml(item['数量'])}" data-price="${escapeHtml(item['価格'])}">
                         <summary>不足分の返金を反映する</summary>
                         <div class="history-inputs-grid">
@@ -3942,13 +3954,13 @@ document.addEventListener('DOMContentLoaded', async () => {
                         </div>
                         <output>実入荷数と返金額を入力してください。</output>
                     </details>` : ''}
-                    ${createInputHtml('仕入先', '仕入先', item['仕入先'], 'buy-vendor', null, !isPlanned)}
-                    ${createInputHtml('支払方法', '支払方法', item['支払方法'], 'buy-payment', null, !isPlanned)}
-                    ${generateCategorySelect('区分', '仕入', item['区分'], !isPlanned)}
-                    <div class="input-group mini">${generateStatusSelect(id, '仕入', item['ステータス'])}</div>
+                    ${createInputHtml('仕入先', '仕入先', item['仕入先'], 'buy-vendor', null, !isPlanned || isFinalized)}
+                    ${createInputHtml('支払方法', '支払方法', item['支払方法'], 'buy-payment', null, !isPlanned || isFinalized)}
+                    ${generateCategorySelect('区分', '仕入', item['区分'], !isPlanned || isFinalized)}
+                    <div class="input-group mini">${isFinalized ? `<label>ステータス</label><div class="static-value">${escapeHtml(item['ステータス'] || '-')}</div>` : generateStatusSelect(id, '仕入', item['ステータス'])}</div>
                 </div>
                 <div class="history-note" style="margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(0,0,0,0.1); font-size: 0.85em; color: var(--text-muted);">
-                    <textarea class="note-input" data-header="備考" rows="2" style="width:100%; background:rgba(0,0,0,0.05); border:1px solid rgba(0,0,0,0.1); border-radius:4px; padding:4px;">${escapeHtml(item['備考'] || item['note'] || '')}</textarea>
+                    <textarea class="note-input" data-header="備考" rows="2" maxlength="44000" style="width:100%; background:rgba(0,0,0,0.05); border:1px solid rgba(0,0,0,0.1); border-radius:4px; padding:4px;">${escapeHtml(item['備考'] || item['note'] || '')}</textarea>
                 </div>
             `;
         } else if (tab === 'expense') {
@@ -3960,14 +3972,14 @@ document.addEventListener('DOMContentLoaded', async () => {
                     ${isPending ? '<span class="badge badge-pending" style="margin-left:8px; font-size:10px;">情報未確定</span>' : ''}
                 </div>
                 <div class="history-inputs-grid">
-                    ${createInputHtml('注文日', '注文日', item['注文日'] || item['登録日'], 'expense-date', 'date', false)}
-                    ${createInputHtml('完了日', '完了日', item['完了日'], 'expense-date', 'date', false)}
-                    ${createInputHtml('金額', '合計金額', item['合計金額'], 'exp-price', 'number', !isPlanned)}
-                    ${createInputHtml('数量', '数量', item['数量'], 'exp-quantity', 'number', !isPlanned)}
-                    ${createInputHtml('購入先', '購入先', item['購入先'], 'exp-vendor', null, !isPlanned)}
-                    ${createInputHtml('仕訳', '仕訳', item['仕訳'], 'exp-account', null, !isPlanned)}
-                    ${createInputHtml('支払方法', '支払方法', item['支払方法'], 'exp-payment', null, !isPlanned)}
-                    <div class="input-group mini">${generateStatusSelect(id, '経費', item['ステータス'])}</div>
+                    ${createInputHtml('注文日', '注文日', item['注文日'] || item['登録日'], 'expense-date', 'date', isFinalized)}
+                    ${createInputHtml('完了日', '完了日', item['完了日'], 'expense-date', 'date', isFinalized)}
+                    ${createInputHtml('金額', '合計金額', item['合計金額'], 'exp-price', 'number', !isPlanned || isFinalized)}
+                    ${createInputHtml('数量', '数量', item['数量'], 'exp-quantity', 'number', !isPlanned || isFinalized)}
+                    ${createInputHtml('購入先', '購入先', item['購入先'], 'exp-vendor', null, !isPlanned || isFinalized)}
+                    ${createInputHtml('仕訳', '仕訳', item['仕訳'], 'exp-account', null, !isPlanned || isFinalized)}
+                    ${createInputHtml('支払方法', '支払方法', item['支払方法'], 'exp-payment', null, !isPlanned || isFinalized)}
+                    <div class="input-group mini">${isFinalized ? `<label>ステータス</label><div class="static-value">${escapeHtml(item['ステータス'] || '-')}</div>` : generateStatusSelect(id, '経費', item['ステータス'])}</div>
                     ${['購入予定', '注文済み'].includes(String(item['ステータス'] || '').trim()) && !item['完了日'] ?
                         '<label class="input-group mini"><span>在庫管理</span><select class="qa-expense-stock" data-current="' +
                         (item['管理対象'] == 1 ? 1 : 0) + '"><option value="0"' + (item['管理対象'] == 1 ? '' : ' selected') +
@@ -3980,7 +3992,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     </label>
                 </div>
                 <div class="history-note" style="margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(0,0,0,0.1); font-size: 0.85em; color: var(--text-muted);">
-                    <textarea class="note-input" data-header="備考" rows="2" style="width:100%; background:rgba(0,0,0,0.05); border:1px solid rgba(0,0,0,0.1); border-radius:4px; padding:4px;">${escapeHtml(item['備考'] || item['note'] || '')}</textarea>
+                    <textarea class="note-input" data-header="備考" rows="2" maxlength="44000" style="width:100%; background:rgba(0,0,0,0.05); border:1px solid rgba(0,0,0,0.1); border-radius:4px; padding:4px;">${escapeHtml(item['備考'] || item['note'] || '')}</textarea>
                 </div>
             `;
         } else if (tab === 'manufacturing') {
@@ -3989,16 +4001,16 @@ document.addEventListener('DOMContentLoaded', async () => {
                 <div class="process-steps-container">
                     <label class="group-label">工程進捗管理</label>
                     <div class="process-dates-grid">
-                        <div class="date-input-mini"><label>開始</label><input type="date" class="date-input" data-header="製造開始日" value="${formatISODate(item['製造開始日'])}"></div>
-                        <div class="date-input-mini"><label>着手</label><input type="date" class="date-input" data-header="製造着手日" value="${formatISODate(item['製造着手日'])}"></div>
-                        <div class="date-input-mini"><label>テスト</label><input type="date" class="date-input" data-header="テスト開始日" value="${formatISODate(item['テスト開始日'])}"></div>
-                        <div class="date-input-mini"><label>梱包</label><input type="date" class="date-input" data-header="梱包開始日" value="${formatISODate(item['梱包開始日'])}"></div>
-                        <div class="date-input-mini"><label>完了</label><input type="date" class="date-input" data-header="製造完了日" value="${formatISODate(item['製造完了日'])}"></div>
-                        <div class="date-input-mini">${generateStatusSelect(id, '製造', item['ステータス'])}</div>
+                        <div class="date-input-mini"><label>開始</label>${isFinalized ? `<div class="static-value">${escapeHtml(formatDate(item['製造開始日'], 'full'))}</div>` : `<input type="date" class="date-input" data-header="製造開始日" value="${formatISODate(item['製造開始日'])}">`}</div>
+                        <div class="date-input-mini"><label>着手</label>${isFinalized ? `<div class="static-value">${escapeHtml(formatDate(item['製造着手日'], 'full'))}</div>` : `<input type="date" class="date-input" data-header="製造着手日" value="${formatISODate(item['製造着手日'])}">`}</div>
+                        <div class="date-input-mini"><label>テスト</label>${isFinalized ? `<div class="static-value">${escapeHtml(formatDate(item['テスト開始日'], 'full'))}</div>` : `<input type="date" class="date-input" data-header="テスト開始日" value="${formatISODate(item['テスト開始日'])}">`}</div>
+                        <div class="date-input-mini"><label>梱包</label>${isFinalized ? `<div class="static-value">${escapeHtml(formatDate(item['梱包開始日'], 'full'))}</div>` : `<input type="date" class="date-input" data-header="梱包開始日" value="${formatISODate(item['梱包開始日'])}">`}</div>
+                        <div class="date-input-mini"><label>完了</label>${isFinalized ? `<div class="static-value">${escapeHtml(formatDate(item['製造完了日'], 'full'))}</div>` : `<input type="date" class="date-input" data-header="製造完了日" value="${formatISODate(item['製造完了日'])}">`}</div>
+                        <div class="date-input-mini">${isFinalized ? `<label>ステータス</label><div class="static-value">${escapeHtml(item['ステータス'] || '-')}</div>` : generateStatusSelect(id, '製造', item['ステータス'])}</div>
                     </div>
                 </div>
                 <div class="history-note" style="margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(0,0,0,0.12); font-size: 0.85em; color: var(--text-muted);">
-                    <textarea class="note-input" data-header="備考" rows="2" style="width:100%; background:rgba(0,0,0,0.05); border:1px solid rgba(0,0,0,0.1); border-radius:4px; padding:4px;">${escapeHtml(item['備考'] || item['note'] || item['メモ'] || '')}</textarea>
+                    <textarea class="note-input" data-header="備考" rows="2" maxlength="44000" style="width:100%; background:rgba(0,0,0,0.05); border:1px solid rgba(0,0,0,0.1); border-radius:4px; padding:4px;">${escapeHtml(item['備考'] || item['note'] || item['メモ'] || '')}</textarea>
                 </div>
             `;
         } else if (tab === 'sales') {
@@ -4010,35 +4022,42 @@ document.addEventListener('DOMContentLoaded', async () => {
             innerHTML += `
                 <div class="history-product-info" style="display: flex; align-items: center;">${thumbHtml}${escapeHtml(itemName)} 数量:${escapeHtml(item['数量'])} 価格:¥${escapeHtml(formattedTotal)}(単価:¥${escapeHtml(formattedUnit)}) 送料:¥${escapeHtml((item['送料'] || 0).toLocaleString())}</div>
                 <div class="history-inputs-grid" style="margin-bottom: 8px;">
-                    ${createInputHtml('販売開始日', '販売開始日', item['販売開始日'], 'sales-date', 'date', false)}
+                    ${createInputHtml('販売開始日', '販売開始日', item['販売開始日'], 'sales-date', 'date', isFinalized)}
                     <div class="input-group mini"><label>発送方法</label><div class="static-value">${escapeHtml(item['発送方法'] || '-')}</div></div>
                 </div>
                 ${['入金待ち', '取引開始', '受注', '開始'].includes(String(item['ステータス'] || '').trim()) && !item['発送日'] && !item['受取日'] && !item['取引完了日'] ? '<button type="button" class="shipping-change-open history-detail-link">発送方法を変更</button>' : ''}
                 <div class="process-steps-container">
                     <label class="group-label">取引工程日付</label>
                     <div class="process-dates-grid" style="grid-template-columns: repeat(2, 1fr);">
-                        <div class="date-input-mini"><label>発送日</label><input type="date" class="date-input" data-header="発送日" value="${formatISODate(item['発送日'])}"></div>
-                        <div class="date-input-mini"><label>受取日</label><input type="date" class="date-input" data-header="受取日" value="${formatISODate(item['受取日'])}"></div>
-                        <div class="date-input-mini"><label>完了</label><input type="date" class="date-input" data-header="取引完了日" value="${formatISODate(item['取引完了日'])}"></div>
-                        <div class="date-input-mini">${generateStatusSelect(id, '販売', item['ステータス'])}</div>
+                        <div class="date-input-mini"><label>発送日</label>${isFinalized ? `<div class="static-value">${escapeHtml(formatDate(item['発送日'], 'full'))}</div>` : `<input type="date" class="date-input" data-header="発送日" value="${formatISODate(item['発送日'])}">`}</div>
+                        <div class="date-input-mini"><label>受取日</label>${isFinalized ? `<div class="static-value">${escapeHtml(formatDate(item['受取日'], 'full'))}</div>` : `<input type="date" class="date-input" data-header="受取日" value="${formatISODate(item['受取日'])}">`}</div>
+                        <div class="date-input-mini"><label>完了</label>${isFinalized ? `<div class="static-value">${escapeHtml(formatDate(item['取引完了日'], 'full'))}</div>` : `<input type="date" class="date-input" data-header="取引完了日" value="${formatISODate(item['取引完了日'])}">`}</div>
+                        <div class="date-input-mini">${isFinalized ? `<label>ステータス</label><div class="static-value">${escapeHtml(item['ステータス'] || '-')}</div>` : generateStatusSelect(id, '販売', item['ステータス'])}</div>
                     </div>
                 </div>
                 <div class="history-inputs-grid" style="grid-template-columns: 1fr; margin-top: 8px;">
                     <div class="input-group mini">
                         <label>追跡番号</label>
                         <div style="display: flex; gap: 4px; align-items: center;">
-                            <input type="text" class="note-input" data-header="追跡番号" value="${escapeHtml(item['追跡番号'] || '')}" placeholder="追跡番号" style="flex: 1;">
+                            <input type="text" class="note-input" data-header="追跡番号" maxlength="100" value="${escapeHtml(item['追跡番号'] || '')}" placeholder="追跡番号" style="flex: 1;">
                             ${trackingUrl ? `<a href="${trackingUrl}" target="_blank" class="mini-icon-link" title="配送状況を確認"><ion-icon name="navigate-circle-outline"></ion-icon></a>` : ''}
                         </div>
                     </div>
                 </div>
                 <div class="history-note" style="margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(0,0,0,0.12); font-size: 0.85em; color: var(--text-muted);">
-                    <textarea class="note-input" data-header="備考" rows="2" style="width:100%; background:rgba(0,0,0,0.05); border:1px solid rgba(0,0,0,0.1); border-radius:4px; padding:4px;">${escapeHtml(item['備考'] || item['note'] || '')}</textarea>
+                    <textarea class="note-input" data-header="備考" rows="2" maxlength="44000" style="width:100%; background:rgba(0,0,0,0.05); border:1px solid rgba(0,0,0,0.1); border-radius:4px; padding:4px;">${escapeHtml(item['備考'] || item['note'] || '')}</textarea>
                 </div>
             `;
         }
 
         card.innerHTML = innerHTML;
+        if (isFinalized) {
+            card._finalizedOriginal = {
+                '備考': String(item['備考'] ?? item['note'] ?? (tab === 'manufacturing' ? (item['メモ'] ?? '') : '')),
+                'レシート': item['レシート'] == 1 ? 1 : 0,
+                '追跡番号': String(item['追跡番号'] ?? '')
+            };
+        }
         const refund = card.querySelector('.purchase-refund');
         refund?.addEventListener('input', () => {
             const values = readPurchaseRefund(refund);
@@ -4228,6 +4247,90 @@ document.addEventListener('DOMContentLoaded', async () => {
         const originalHTML = btn.innerHTML;
         const id = btn.getAttribute('data-id');
         const card = btn.closest('.history-card');
+        if (btn.getAttribute('data-finalized') === 'true') {
+            const tab = btn.getAttribute('data-tab');
+            const original = card._finalizedOriginal || {};
+            const allowedUpdates = {};
+            const expectedFields = {};
+            const noteInput = card.querySelector('.note-input[data-header="備考"]');
+            if (noteInput) {
+                const noteVal = noteInput.value;
+                if (noteVal.length > 44000) {
+                    alert('備考は44,000文字以内で入力してください。');
+                    return;
+                }
+                const origNote = String(original['備考'] ?? '');
+                if (noteVal !== origNote) {
+                    allowedUpdates['備考'] = noteVal;
+                    expectedFields['備考'] = origNote;
+                }
+            }
+            if (tab === 'expense') {
+                const rctChk = card.querySelector('.chk-input[data-header="レシート"]');
+                if (rctChk) {
+                    const rctVal = rctChk.checked ? 1 : 0;
+                    const origRct = original['レシート'] == 1 ? 1 : 0;
+                    if (rctVal !== origRct) {
+                        allowedUpdates['レシート'] = rctVal;
+                        expectedFields['レシート'] = origRct;
+                    }
+                }
+            }
+            if (tab === 'sales') {
+                const trackInput = card.querySelector('.note-input[data-header="追跡番号"]');
+                if (trackInput) {
+                    const trackVal = trackInput.value;
+                    if (trackVal.length > 100 || /[\r\n]/.test(trackVal)) {
+                        alert('追跡番号は改行なしの100文字以内で入力してください。');
+                        return;
+                    }
+                    const origTrack = String(original['追跡番号'] ?? '');
+                    if (trackVal !== origTrack) {
+                        allowedUpdates['追跡番号'] = trackVal;
+                        expectedFields['追跡番号'] = origTrack;
+                    }
+                }
+            }
+            if (Object.keys(allowedUpdates).length === 0) {
+                showToast('変更がありません。');
+                return;
+            }
+            const refreshScope = (id.startsWith('P') || id.startsWith('A')) ? 'purchase' :
+                id.startsWith('E') ? 'expense' :
+                    id.startsWith('M') ? 'manufacturing' :
+                        id.startsWith('S') ? 'sales' : 'all';
+            setButtonBusy_(btn, true, '保存中…');
+            try {
+                const response = await fetchAPI('updateTransaction', {
+                    id: id,
+                    updates: { dates: allowedUpdates, expectedFields },
+                    scope: refreshScope
+                });
+                if (response.status === 'success') {
+                    showToast('補足情報を保存しました');
+                    const hData = response.historyData || response.data?.historyData;
+                    if (hData?.rawData) {
+                        lastRawData = Object.assign({}, lastRawData, hData.rawData);
+                        const processed = processClientData(lastRawData);
+                        lastHistoryData = processed;
+                        renderAllHistory(processed);
+                        saveHistoryToCache(lastRawData);
+                    } else {
+                        await fetchHistory(refreshScope);
+                    }
+                } else {
+                    throw new Error(response.message);
+                }
+            } catch (e) {
+                console.error(e);
+                showToast("更新失敗: " + e.message, 'error');
+                btn.innerHTML = originalHTML;
+                btn.disabled = false;
+            } finally {
+                setButtonBusy_(btn, false);
+            }
+            return;
+        }
         const statusSelect = card.querySelector('.status-select');
         const newStatus = statusSelect ? statusSelect.value : '';
         const oldStatus = btn.getAttribute('data-current-status') || '';
@@ -7738,7 +7841,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             (s.invalid?'<p role="alert">工程別数量が不正です。製造IDを添えて報告してください。</p>':
                 (counts.length>1?'<div class="mf-counts">'+counts.map(([k,n])=>'<span>'+escapeHtml(k)+' '+n+'個</span>').join('')+'</div>':'')+
                 (mixedPrice?'<p class="mf-cost">完成済み平均単価：'+escapeHtml(historyMoney_(completedUnit))+'</p>':'')+
-                '<div class="process-dates-grid mf-dates">'+dateFields.map(([label,key])=>'<div class="date-input-mini"><label>'+label+'</label>'+(['製造着手日','テスト開始日','梱包開始日'].includes(key)&&!pending?'<input type="date" class="mf-date-input'+(key==='製造着手日'?' mf-start-date':'')+'" data-field="'+key+'" aria-label="'+label+'日" value="'+escapeHtml(mfStartDay_(row[key]))+'">':'<div class="static-value">'+escapeHtml(formatDate(row[key],'full'))+'</div>')+'</div>').join('')+'</div>'+
+                '<div class="process-dates-grid mf-dates">'+dateFields.map(([label,key])=>'<div class="date-input-mini"><label>'+label+'</label>'+(['製造着手日','テスト開始日','梱包開始日','製造完了日'].includes(key)&&!pending?'<input type="date" class="mf-date-input'+(key==='製造着手日'?' mf-start-date':'')+'" data-field="'+key+'" aria-label="'+label+'日" value="'+escapeHtml(mfStartDay_(row[key]))+'">':'<div class="static-value">'+escapeHtml(formatDate(row[key],'full'))+'</div>')+'</div>').join('')+'</div>'+
                 (groups.length&&!pending?'<div class="mf-inline-controls'+(groups.length>1?' has-source':'')+'"><label'+(groups.length>1?'':' hidden')+'>対象の工程<select class="mf-card-from">'+groups.map(k=>'<option>'+k+'</option>').join('')+'</select></label><label>ステータス<select class="mf-card-to"></select></label><label>数量<input class="mf-card-quantity" type="number" min="1" step="1" inputmode="numeric"></label></div>':'<p>'+escapeHtml(row['ステータス'])+'</p>')+
                 (pending?'<p>処理結果の確認が必要です。同じ操作を新しく登録しないでください。</p>':'')+
                 '<button type="button" class="history-detail-link mf-recover"'+(pending?'':' hidden')+'>処理結果を確認</button>'+

@@ -1,5 +1,5 @@
 document.addEventListener('DOMContentLoaded', async () => {
-    const APP_VERSION = '2026.12.30.1'; // version.jsonからbuild.ps1で同期
+    const APP_VERSION = '2027.01.02.2'; // version.jsonからbuild.ps1で同期
     console.log('System initialization started... (' + APP_VERSION + ')');
 
     // ---- API Configuration ----
@@ -22,6 +22,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const transactionSubmissionLocks_ = new Set();
     let ledgerYear = new Date().getFullYear();
     let ledgerPeriod = String(new Date().getMonth() + 1).padStart(2, '0'); // デフォルトは「今月」
+    let ledgerYearAutoFallback = false;
     let ledgerIncludePersonal = false; // 月次明細の個人合算フラグ（デフォルト: 事業のみ）
     let dashboardSelectedMonth = null; // グラフ内の選択月。共通期間・帳票とは独立
 
@@ -47,7 +48,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             fields: [
                 { name: '商品ID', type: 'text', visible: true, editable: false, required: true, auto: true },
                 { name: '表示順', type: 'number', visible: true, editable: true, required: true },
-                { name: '品名', type: 'text', visible: true, editable: false, required: true },
+                { name: '品名', type: 'text', visible: true, editable: true, required: true },
                 { name: 'カテゴリ', type: 'select', visible: true, editable: true, options: ['パーツ', 'パーツ2', '単体商品', '商品', '経費'], required: true },
                 { name: '説明', type: 'textarea', visible: true, editable: true, required: false },
                 { name: '使用FLG', type: 'switch', visible: true, editable: true, required: true },
@@ -99,7 +100,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         'M_BOM': {
             key: '品名',
             fields: [
-                { name: '品名', type: 'select', visible: true, editable: false, refMaster: 'M_商品', filter: (r) => r['カテゴリ'] === '商品', required: true },
+                { name: '品名', type: 'select', visible: true, editable: false, refMaster: 'M_商品', filter: (r) => ['商品', 'パーツ2'].includes(r['カテゴリ']), required: true },
                 { name: '部品', type: 'select', visible: true, editable: false, refMaster: 'M_商品', filter: (r) => ['パーツ', '単体商品'].includes(r['カテゴリ']), required: true },
                 { name: '数量', type: 'number', visible: true, editable: true, required: true },
                 { name: '説明', type: 'textarea', visible: true, editable: true, required: false }
@@ -109,7 +110,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             key: '品名',
             fields: [
                 { name: '表示順', type: 'number', visible: true, editable: true, required: true },
-                { name: '品名', type: 'text', visible: true, editable: false, required: true },
+                { name: '品名', type: 'text', visible: true, editable: true, required: true },
                 { name: 'デフォルト仕訳', type: 'select', visible: true, editable: true, refMaster: 'M_仕訳', required: false },
                 { name: '使用FLG', type: 'switch', visible: true, editable: true, required: true }
             ]
@@ -119,7 +120,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             fields: [
                 { name: '優先度', type: 'number', visible: true, editable: true, required: true },
                 { name: '表示順', type: 'number', visible: true, editable: true, required: true },
-                { name: '品名', type: 'text', visible: true, editable: false, required: true },
+                { name: '品名', type: 'text', visible: true, editable: true, required: true },
                 { name: 'カテゴリ', type: 'text', visible: true, editable: false, required: true },
                 { name: '現在庫数', type: 'number', visible: true, editable: false, required: true },
                 { name: '閾値', type: 'number', visible: true, editable: true, required: true },
@@ -700,6 +701,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const activeTab = document.querySelector('.nav-item.active');
                 if (activeTab && activeTab.getAttribute('data-target') === 'ledger') {
                     if (typeof renderLedger === 'function') renderLedger();
+                }
+                const cachedNotices = localStorage.getItem('inventory_notices_cache');
+                if (cachedNotices) {
+                    try { notices?.init(JSON.parse(cachedNotices)); } catch (_) {}
                 }
                 return true;
             }
@@ -1744,8 +1749,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                         options = statuses.map(s => s['ステータス名称']);
                     } else {
                         let masterData = masters[masterName] || [];
-                        if (ctrl['抽出条件']) {
-                            masterData = parseAndApplyFilter(masterData, ctrl['抽出条件'], masters);
+                        const filterCondition = ctrl['抽出条件'] || (elm.id === 'make-item' ? 'カテゴリ:商品,パーツ2' : '');
+                        if (filterCondition) {
+                            masterData = parseAndApplyFilter(masterData, filterCondition, masters);
                         }
                         if (masterData && masterData.length > 0) {
                             const excludeFields = ['表示順', '使用FLG', 'カテゴリ', '手数料率', '送料', '用途区分', '説明', 'デフォルト仕訳', '役割（タイプ）', '対象機能', '画面名称', '商品ID', '仕入先ID', '売先ID', '発送ID', '仕訳ID', '画像URL'];
@@ -4514,9 +4520,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
                     // 1. 該当レコードの生データを特定して置換
                     const sheetData = lastRawData[response.sheetName] || [];
-                    const idColIdx = 0; // 常に1列目がID
+                    const idNameMap = { 'T_仕入': '仕入ID', 'T_経費': '経費ID', 'T_製造': '製造ID', 'T_販売': '販売ID' };
+                    const sheetHeaders = Array.isArray(sheetData[0]) ? sheetData[0].map(h => String(h || '').trim()) : [];
+                    const foundIdIdx = idNameMap[response.sheetName] ? sheetHeaders.indexOf(idNameMap[response.sheetName]) : -1;
+                    const idColIdx = foundIdIdx !== -1 ? foundIdIdx : 0;
                     const targetId = id;
-                    const rowIndex = sheetData.findIndex(r => r[idColIdx] == targetId);
+                    const rowIndex = sheetData.findIndex((r, idx) => idx > 0 && r[idColIdx] == targetId);
 
                     if (rowIndex !== -1) {
                         sheetData[rowIndex] = response.newRecord;
@@ -4579,13 +4588,36 @@ document.addEventListener('DOMContentLoaded', async () => {
     function renderLedger() {
         if (!lastHistoryData || !lastHistoryData.ledger) return;
 
+        const ledger = lastHistoryData.ledger;
+        const availableYears = new Set();
+        const availableMonths = [];
+        ledger.forEach(row => {
+            const d = new Date(row['日付']);
+            if (isNaN(d.getTime())) return;
+            availableYears.add(d.getFullYear());
+            availableMonths.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+        });
+        const currentCalYear = new Date().getFullYear();
+        if (ledgerYearAutoFallback && availableYears.has(currentCalYear)) {
+            ledgerYear = currentCalYear;
+            ledgerPeriod = String(new Date().getMonth() + 1).padStart(2, '0');
+            ledgerYearAutoFallback = false;
+        }
+        if (availableYears.size > 0 && !availableYears.has(ledgerYear)) {
+            ledgerYear = Array.from(availableYears).sort((a, b) => b - a)[0];
+            ledgerYearAutoFallback = true;
+            const yearMonths = availableMonths.filter(ym => ym.startsWith(`${ledgerYear}-`)).sort();
+            if (/^\d{2}$/.test(ledgerPeriod) && yearMonths.length > 0) {
+                ledgerPeriod = yearMonths[yearMonths.length - 1].slice(5);
+            }
+        }
+
         // 共通フィルタの描画/更新
-        updateLedgerPeriodFilters(lastHistoryData.ledger);
+        updateLedgerPeriodFilters(ledger);
 
         // 在庫アラートの表示
         renderInventoryAlerts();
 
-        const ledger = lastHistoryData.ledger;
         const personalSalesByMonth = ledgerIncludePersonal ? (lastHistoryData.personalSalesByMonth || {}) : {};
         const recentActions = lastHistoryData.recentActions || [];
 
@@ -5052,6 +5084,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         container.querySelectorAll('[data-year]').forEach(btn => {
             btn.onclick = () => {
                 ledgerYear = parseInt(btn.dataset.year);
+                ledgerYearAutoFallback = false;
+                if (/^\d{2}$/.test(ledgerPeriod)) {
+                    const yearMonths = [];
+                    ledger.forEach(row => {
+                        const d = new Date(row['日付']);
+                        if (!isNaN(d.getTime()) && d.getFullYear() === ledgerYear) {
+                            yearMonths.push(String(d.getMonth() + 1).padStart(2, '0'));
+                        }
+                    });
+                    if (yearMonths.length > 0 && !yearMonths.includes(ledgerPeriod)) {
+                        yearMonths.sort();
+                        ledgerPeriod = yearMonths[yearMonths.length - 1];
+                    }
+                }
                 dashboardSelectedMonth = null;
                 renderLedger();
             };
@@ -5059,6 +5105,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         container.querySelectorAll('[data-period]').forEach(btn => {
             btn.onclick = () => {
                 ledgerPeriod = btn.dataset.period;
+                ledgerYearAutoFallback = false;
                 dashboardSelectedMonth = null;
                 renderLedger();
             };
@@ -5067,6 +5114,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (monthPicker) {
             monthPicker.onchange = () => {
                 if (monthPicker.value) {
+                    ledgerYearAutoFallback = false;
                     ledgerPeriod = monthPicker.value;
                     dashboardSelectedMonth = null;
                     renderLedger();
@@ -5694,6 +5742,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         function accept(items) {
             ready = true;
             active = Array.isArray(items) ? items.filter(v => v.state === '表示中') : [];
+            if (Array.isArray(items)) {
+                try { localStorage.setItem('inventory_notices_cache', JSON.stringify(active)); } catch (_) {}
+            }
             render();
             clearTimeout(timer);
             const midnight = Date.parse(day() + 'T00:00:00+09:00') + 86400000;
@@ -6049,9 +6100,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!confirm(`この項目のステータスを変更しますか？`)) return;
         setLoading(true, 'マスタを更新中...');
         try {
+            const targetId = ['M_商品', 'T_在庫集計'].includes(masterKey) && typeof id === 'string'
+                ? { productId: id } : id;
             const res = await fetchAPI('updateMasterRecord', {
                 masterName: masterKey,
-                id: id,
+                id: targetId,
                 updates: { '使用FLG': newStatus ? 1 : 0 }
             });
             if (res.status === 'success') {
